@@ -121,30 +121,34 @@ def make_charts(errors):
 
 
 # ============================================================
-# 3. Playwright: サイトスクショ + 内部指標抽出
+# 3. Playwright: サイトスクショ + 表のDOM再構築 + 内部指標抽出
 # ============================================================
-# スクショ対象の設定。増減したい場合はここを編集する。
-#   selectors: 先頭から順に試行。"largest-table"=ページ内最大のtable、None=ビューポート全体
-#   viewport:  (幅, 高さ)。サイトのレイアウトに合わせる
-#   wait_ms:   JS描画待ち時間
+# 取得対象の設定。増減したい場合はここを編集する。
+#   mode="table":  スクショではなく表データをDOMから読み、自前のHTML表として描画
+#                  (追従メニューバーの写り込み問題を原理的に回避)
+#   selectors:     スクショ時のセレクタ候補。"largest-table"=最大のtable、
+#                  "panel:ラベル"=ラベルを含む最小パネル、
+#                  "panel2:A|B"=AとB両方を含む最小コンテナ、None=ビューポート
+#   extract=(指標キー, 表ヘッダーのキーワード): ページの表から数値も取得
 SHOT_TARGETS = [
-    # extract=(指標キー, 表ヘッダーのキーワード): 撮影した表から数値も取得する
     dict(url="https://sekai-kabuka.com/pc-index.html",
          cid="dash_world", title="世界の株価 ダッシュボード",
          selectors=["panel2:日経平均|台湾", None], viewport=(1000, 1800), wait_ms=10000),
     dict(url="https://nikkei225jp.com/data/sinyou.php",
          cid="sinyou", title="信用評価損益率・信用残",
+         mode="table", max_rows=15,
          selectors=["largest-table", None], viewport=(1280, 1400), wait_ms=12000),
     dict(url="https://nikkei225jp.com/data/karauri.php",
          cid="karauri", title="空売り比率 90営業日",
+         mode="table", max_rows=15,
          selectors=["largest-table", None], viewport=(1280, 1400), wait_ms=12000,
          extract=("short_ratio", "合計")),
     dict(url="https://nikkei225jp.com/data/touraku.php",
          cid="touraku_table", title="騰落レシオ 90営業日",
+         mode="table", max_rows=15,
          selectors=["largest-table", None], viewport=(1280, 1400), wait_ms=12000,
          extract=("touraku", "25日")),
     # 価格帯別 外資系バイアス: 先物手口ページ→オプション手口ページの順で探す
-    # (パネルが見つからなければ掲載しない: fallback_viewport=False)
     dict(url="https://nikkei225jp.com/data/futures.php",
          cid="bias_fut", title="価格帯別 外資系バイアス(週次)",
          selectors=["panel:価格帯別"], viewport=(1280, 1600), wait_ms=12000,
@@ -168,7 +172,17 @@ _LARGEST_TABLE_JS = """() => {
     return best;
 }"""
 
-# 2つのラベルを両方含む最小コンテナを探す(パネルグリッド全景の切り出し用)
+_PANEL_JS = """(label) => {
+    let best = null, area = Infinity;
+    document.querySelectorAll('div, table, section').forEach(el => {
+        if (!el.innerText || !el.innerText.includes(label)) return;
+        const r = el.getBoundingClientRect();
+        const a = r.width * r.height;
+        if (r.width >= 400 && r.height >= 250 && a < area) { area = a; best = el; }
+    });
+    return best;
+}"""
+
 _PANEL2_JS = """(labels) => {
     const [a, b] = labels.split('|');
     let best = null, area = Infinity;
@@ -182,30 +196,6 @@ _PANEL2_JS = """(labels) => {
     return best;
 }"""
 
-# 対象要素の上部に重なるオーバーレイ(スクロール追従メニュー等)をDOMから完全削除
-# display:noneではなくremove(): サイトJSがスクロールイベントで再表示するのを防ぐ
-_KILL_OVERLAYS_JS = """(el) => {
-    const r = el.getBoundingClientRect();
-    let killed = 0;
-    document.querySelectorAll('body *').forEach(o => {
-        if (o === el || el.contains(o) || o.contains(el)) return;
-        const s = getComputedStyle(o);
-        const or = o.getBoundingClientRect();
-        if (or.width === 0 || or.height === 0) return;
-        // 対象要素の上端120px以内に重なっているか
-        const overlaps = or.bottom > r.top && or.top < r.top + 120 &&
-                         or.right > r.left && or.left < r.right;
-        if (!overlaps) return;
-        const z = parseInt(s.zIndex) || 0;
-        if (s.position === 'fixed' || s.position === 'sticky' ||
-            (s.position === 'absolute' && z >= 5) || z >= 100) {
-            o.remove(); killed++;
-        }
-    });
-    return killed;
-}"""
-
-# fixed/sticky要素(追従メニューバー等)を非表示化: 要素スクショへの被り込み防止
 _HIDE_STICKY_JS = """() => {
     document.querySelectorAll('*').forEach(el => {
         const s = getComputedStyle(el);
@@ -215,12 +205,29 @@ _HIDE_STICKY_JS = """() => {
     });
 }"""
 
+_KILL_OVERLAYS_JS = """(el) => {
+    const r = el.getBoundingClientRect();
+    document.querySelectorAll('body *').forEach(o => {
+        if (o === el || el.contains(o) || o.contains(el)) return;
+        const s = getComputedStyle(o);
+        const or = o.getBoundingClientRect();
+        if (or.width === 0 || or.height === 0) return;
+        const overlaps = or.bottom > r.top && or.top < r.top + 120 &&
+                         or.right > r.left && or.left < r.right;
+        if (!overlaps) return;
+        const z = parseInt(s.zIndex) || 0;
+        if (s.position === 'fixed' || s.position === 'sticky' ||
+            (s.position === 'absolute' && z >= 5) || z >= 100) {
+            o.remove();
+        }
+    });
+}"""
+
 # 表のヘッダー行からキーワード列を特定し、最初のデータ行の値を返す
 _TABLE_VALUE_JS = """(keyword) => {
     for (const table of document.querySelectorAll('table')) {
         const rows = [...table.querySelectorAll('tr')];
         if (rows.length < 2) continue;
-        // ヘッダー行は先頭3行から探す
         for (let h = 0; h < Math.min(3, rows.length - 1); h++) {
             const headers = [...rows[h].querySelectorAll('th,td')].map(c => c.innerText);
             const idx = headers.findIndex(x => x.includes(keyword));
@@ -237,26 +244,23 @@ _TABLE_VALUE_JS = """(keyword) => {
     return null;
 }"""
 
-# ラベル文字列を含む「最小の妥当サイズパネル」を探す(Xボタン付きパネルの切り出し用)
-_PANEL_JS = """(label) => {
-    let best = null, area = Infinity;
-    document.querySelectorAll('div, table, section').forEach(el => {
-        if (!el.innerText || !el.innerText.includes(label)) return;
-        const r = el.getBoundingClientRect();
+# ページ内最大の表から先頭maxRows行のセルテキストを2次元配列で取得
+_TABLE_DATA_JS = """(maxRows) => {
+    let best = null, area = 0;
+    document.querySelectorAll('table').forEach(t => {
+        const r = t.getBoundingClientRect();
         const a = r.width * r.height;
-        if (r.width >= 400 && r.height >= 250 && a < area) { area = a; best = el; }
+        if (a > area && r.width > 300) { area = a; best = t; }
     });
-    return best;
+    if (!best) return null;
+    const rows = [...best.querySelectorAll('tr')].slice(0, maxRows);
+    return rows.map(tr =>
+        [...tr.querySelectorAll('th,td')].map(c => c.innerText.trim()));
 }"""
-
-# 表に日付らしき文字列(例 2026/07/15, 2026-07-15)が現れるまで待つ
-_DATE_READY_JS = "() => /20\\d\\d[\\/\\-]\\d{1,2}[\\/\\-]\\d{1,2}/.test(document.body.innerText)"
 
 
 def _shoot(page, path, selectors, fallback_viewport=True):
-    """セレクタ候補を順に試して要素スクショ。
-    "largest-table"=最大のtable、"panel:ラベル"=ラベルを含む最小パネル、None=ビューポート。
-    全滅時: fallback_viewport=Trueならビューポート撮影、Falseなら撮影しない(False返し)"""
+    """セレクタ候補を順に試して要素スクショ。全滅時はfallback_viewportに従う"""
     for sel in selectors:
         try:
             if sel is None:
@@ -264,17 +268,15 @@ def _shoot(page, path, selectors, fallback_viewport=True):
                 return True
             if sel == "largest-table":
                 el = page.evaluate_handle(_LARGEST_TABLE_JS).as_element()
-            elif sel.startswith("panel:"):
-                el = page.evaluate_handle(_PANEL_JS, sel[6:]).as_element()
             elif sel.startswith("panel2:"):
                 el = page.evaluate_handle(_PANEL2_JS, sel[7:]).as_element()
+            elif sel.startswith("panel:"):
+                el = page.evaluate_handle(_PANEL_JS, sel[6:]).as_element()
             else:
                 el = page.query_selector(sel)
             if el:
                 el.scroll_into_view_if_needed()
                 page.wait_for_timeout(500)
-                # スクロールでメニューバーが再表示されるサイトがあるため、
-                # スクロール後にオーバーレイをDOMから削除してから撮影する
                 try:
                     page.evaluate(_KILL_OVERLAYS_JS, el)
                     page.wait_for_timeout(200)
@@ -291,8 +293,7 @@ def _shoot(page, path, selectors, fallback_viewport=True):
 
 
 def _extract_indicator(text, labels, lo=None, hi=None):
-    """ページテキストからラベル近傍の数値を拾う。lo/hiで妥当性レンジを指定し、
-    レンジ外の候補(例: ラベルの隣に株価が来ているケース)は読み飛ばす"""
+    """ページテキストからラベル近傍の数値を拾う(妥当性レンジ付き)"""
     for label in labels:
         for m in re.finditer(re.escape(label) +
                              r"[^0-9\-]{0,60}?(-?\d{1,3}(?:,\d{3})*(?:\.\d+)?)", text):
@@ -305,62 +306,95 @@ def _extract_indicator(text, labels, lo=None, hi=None):
     return None
 
 
+def _render_table(rows):
+    """DOMから取得した表データを自前のHTML表として描画(サイト風の配色)"""
+    html = ['<div style="overflow-x:auto"><table style="border-collapse:collapse;'
+            'font-size:12px;white-space:nowrap">']
+    for i, row in enumerate(rows):
+        is_header = i == 0 or (row and not re.search(r"\d", "".join(row)))
+        html.append("<tr>")
+        for cell in row:
+            if is_header:
+                html.append(f'<th style="background:#4a4a52;color:#fff;padding:4px 8px;'
+                            f'font-weight:normal;border:1px solid #666">{cell}</th>')
+            else:
+                color = ""
+                if cell.startswith("+"):
+                    color = "color:#1a7f37;"
+                elif cell.startswith("-"):
+                    color = "color:#c62828;"
+                align = "right" if re.search(r"\d", cell) else "left"
+                html.append(f'<td style="padding:3px 8px;border:1px solid #ddd;'
+                            f'text-align:{align};{color}">{cell}</td>')
+        html.append("</tr>")
+    html.append("</table></div>")
+    return "".join(html)
+
+
 # 各指標の妥当性レンジ(誤爆防止)
 IND_RANGE = {"nikkei_vi": (10, 90), "touraku": (40, 200), "short_ratio": (15, 70)}
 
 
 def fetch_indicators_requests(errors):
-    """stock-marketdata.comのサーバーレンダリング済み時系列表から内部指標を取得。
-    ページ内の最初のデータ行(=最新営業日)の値を、妥当性レンジで検証して採用"""
+    """requestsで取れる内部指標を先行取得(残りはPlaywright側で補完)"""
     import requests
     out = {"nikkei_vi": None, "touraku": None, "short_ratio": None}
-    # 日経VI: 日経公式インデックスサイト(静的HTML)を第一ソースに
+
+    # 日経VI 第一ソース: 日経公式の日次CSV(前営業日終値)
     try:
-        r = requests.get("https://indexes.nikkei.co.jp/nkave/index/profile?idx=nk225vi",
-                         headers=UA, timeout=25)
+        r = requests.get(
+            "https://indexes.nikkei.co.jp/nkave/historical/"
+            "nikkei_stock_average_vi_daily_jp.csv",
+            headers=UA, timeout=25)
         r.raise_for_status()
         lo, hi = IND_RANGE["nikkei_vi"]
-        for m in re.finditer(r"([\d,]+\.\d+)", r.text):
-            v = float(m.group(1).replace(",", ""))
-            if lo <= v <= hi:
-                out["nikkei_vi"] = v
+        lines = [l for l in r.text.splitlines() if l.strip()]
+        for line in reversed(lines[-5:]):
+            for f in reversed(line.split(",")):
+                try:
+                    v = float(f.strip().strip('"'))
+                except ValueError:
+                    continue
+                if lo <= v <= hi:
+                    out["nikkei_vi"] = v
+                    break
+            if out["nikkei_vi"] is not None:
                 break
     except Exception as e:
-        errors.append(f"nikkei_vi取得(日経公式): {type(e).__name__}: {e}")
+        errors.append(f"日経VI(公式CSV): {type(e).__name__}: {e}")
 
-    # 補助ソース: stock-marketdata(失敗しても後段のスクショ表抽出でカバーするためエラー欄非表示)
-    srcs = [
-        ("short_ratio", "https://stock-marketdata.com/karauri.html"),
-        ("nikkei_vi",   "https://stock-marketdata.com/vi.html"),
-    ]
-    for key, url in srcs:
-        if out[key] is not None:
-            continue
-        lo, hi = IND_RANGE[key]
+    # 第二ソース: 日経公式プロフィールページ(リアルタイム値)
+    if out["nikkei_vi"] is None:
         try:
-            r = requests.get(url, headers=UA, timeout=25)
+            r = requests.get(
+                "https://indexes.nikkei.co.jp/nkave/index/profile?idx=nk225vi",
+                headers=UA, timeout=25)
             r.raise_for_status()
-            for m in re.finditer(r"20\d{2}/\d{2}/\d{2}\D{0,60}?(\d{1,3}(?:\.\d+)?)", r.text):
-                v = float(m.group(1))
+            lo, hi = IND_RANGE["nikkei_vi"]
+            m = re.search(r"ボラティリティー・インデックス", r.text)
+            seg = r.text[m.end():m.end() + 2000] if m else r.text
+            for mm in re.finditer(r"([\d,]+\.\d+)", seg):
+                v = float(mm.group(1).replace(",", ""))
                 if lo <= v <= hi:
-                    out[key] = v
+                    out["nikkei_vi"] = v
                     break
-        except Exception:
-            pass
+        except Exception as e:
+            errors.append(f"日経VI(公式ページ): {type(e).__name__}: {e}")
     return out
 
 
 def playwright_capture(errors, indicators=None):
-    """返り値: (indicators dict, screenshots [(cid, タイトル, パス)])
-    indicators: 既に取得済みの値(None項目のみPlaywrightで補完する)"""
+    """返り値: (indicators dict, media list)
+    media: dict(kind="img", cid, title, path, url)
+        or dict(kind="table", cid, title, html, url)"""
     if indicators is None:
         indicators = {"nikkei_vi": None, "touraku": None, "short_ratio": None}
-    shots = []
+    media = []
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
         errors.append("Playwright未インストール")
-        return indicators, shots
+        return indicators, media
 
     with sync_playwright() as pw:
         browser = pw.chromium.launch(
@@ -372,10 +406,8 @@ def playwright_capture(errors, indicators=None):
             locale="ja-JP",
         )
 
-        # --- 設定リストのスクショを順に撮影 ---
         done = set()
         for t in SHOT_TARGETS:
-            # skip_if: 指定cidが撮影済みならこの対象はスキップ(代替ソース用)
             if any(c in done for c in t.get("skip_if", [])):
                 continue
             try:
@@ -383,28 +415,45 @@ def playwright_capture(errors, indicators=None):
                 page.set_viewport_size(
                     {"width": t["viewport"][0], "height": t["viewport"][1]})
                 page.goto(t["url"], timeout=45000, wait_until="domcontentloaded")
-                # データ系ページは日付文字列の出現(=表の描画完了)を待つ
                 if "/data/" in t["url"]:
                     try:
                         page.wait_for_function(_DATE_READY_JS, timeout=20000)
                     except Exception:
-                        pass  # 出なくても続行(固定待機でカバー)
+                        pass
                 page.wait_for_timeout(t["wait_ms"])
-                # 追従メニューバー等を非表示化してから撮影(表の先頭行への被り防止)
                 try:
                     page.evaluate(_HIDE_STICKY_JS)
                     page.wait_for_timeout(300)
                 except Exception:
                     pass
-                path = WORKDIR / f"{t['cid']}.png"
-                if _shoot(page, path, t["selectors"],
-                          t.get("fallback_viewport", True)):
-                    shots.append((t["cid"], t["title"], path, t["url"]))
-                    done.add(t["cid"])
-                else:
-                    errors.append(f"スクショ({t['title']}): 対象パネルが見つからずスキップ")
 
-                # 撮影した表から数値も取得(extract設定がある対象のみ)
+                captured = False
+                # 表モード: DOMから表データを読んで自前描画
+                if t.get("mode") == "table":
+                    try:
+                        data = page.evaluate(_TABLE_DATA_JS, t.get("max_rows", 15))
+                        if data and len(data) >= 3 and max(len(r) for r in data) >= 3:
+                            media.append(dict(kind="table", cid=t["cid"],
+                                              title=t["title"],
+                                              html=_render_table(data),
+                                              url=t["url"]))
+                            done.add(t["cid"])
+                            captured = True
+                    except Exception:
+                        pass
+                # 通常モード or 表モードの失敗時: スクショ
+                if not captured:
+                    path = WORKDIR / f"{t['cid']}.png"
+                    if _shoot(page, path, t["selectors"],
+                              t.get("fallback_viewport", True)):
+                        media.append(dict(kind="img", cid=t["cid"],
+                                          title=t["title"], path=path,
+                                          url=t["url"]))
+                        done.add(t["cid"])
+                    else:
+                        errors.append(f"取得({t['title']}): 対象パネルが見つからずスキップ")
+
+                # ページの表から数値も取得(extract設定がある対象のみ)
                 if "extract" in t:
                     key, keyword = t["extract"]
                     if indicators.get(key) is None:
@@ -415,39 +464,27 @@ def playwright_capture(errors, indicators=None):
                                 indicators[key] = float(v)
                         except Exception:
                             pass
-
-                # ついでに数値抽出(該当ページのみ)
                 page.close()
             except Exception as e:
-                errors.append(f"スクショ({t['title']}): {type(e).__name__}: {e}")
+                errors.append(f"取得({t['title']}): {type(e).__name__}: {e}")
 
-        # --- 内部指標のフォールバック抽出(日本市況ページ、未取得がある場合のみ) ---
-        try:
-            if all(v is not None for v in indicators.values()):
-                raise StopIteration  # 全て取得済み
-            page = ctx.new_page()
-            page.set_viewport_size({"width": 1280, "height": 1000})
-            page.goto("https://nikkei225jp.com/chart/", timeout=45000,
-                      wait_until="domcontentloaded")
-            page.wait_for_timeout(10000)
-            body_text = page.inner_text("body")
-            if indicators["nikkei_vi"] is None:
+        # 日経VIがまだ取れていなければ公式ページを実ブラウザで開いて抽出
+        if indicators["nikkei_vi"] is None:
+            try:
+                page = ctx.new_page()
+                page.set_viewport_size({"width": 1200, "height": 900})
+                page.goto("https://indexes.nikkei.co.jp/nkave/index/profile?idx=nk225vi",
+                          timeout=45000, wait_until="domcontentloaded")
+                page.wait_for_timeout(5000)
                 indicators["nikkei_vi"] = _extract_indicator(
-                    body_text, ["日経VI", "日経平均VI", "VI指数"], *IND_RANGE["nikkei_vi"])
-            if indicators["touraku"] is None:
-                indicators["touraku"] = _extract_indicator(
-                    body_text, ["騰落レシオ", "騰落ﾚｼｵ"], *IND_RANGE["touraku"])
-            if indicators["short_ratio"] is None:
-                indicators["short_ratio"] = _extract_indicator(
-                    body_text, ["空売り比率", "空売比率"], *IND_RANGE["short_ratio"])
-            page.close()
-        except StopIteration:
-            pass
-        except Exception as e:
-            errors.append(f"nikkei225jp抽出: {type(e).__name__}: {e}")
+                    page.inner_text("body"),
+                    ["ボラティリティー・インデックス"], *IND_RANGE["nikkei_vi"])
+                page.close()
+            except Exception as e:
+                errors.append(f"日経VI(ブラウザ): {type(e).__name__}: {e}")
 
         browser.close()
-    return indicators, shots
+    return indicators, media
 
 
 # ============================================================
@@ -569,7 +606,7 @@ def _section(title, names, p, url=None):
             f'max-width:560px">{rows}</table>')
 
 
-def build_html(p, ind, charts, shots, errors, asof="?"):
+def build_html(p, ind, media, errors, asof="?"):
     date_str = NOW.strftime("%Y/%m/%d (%a)")
 
     def fmt(v, spec, na="N/A"):
@@ -591,12 +628,14 @@ def build_html(p, ind, charts, shots, errors, asof="?"):
                        for c in comment_lines(p, ind))
 
     img_html = ""
-    for cid, title, _, link in shots + charts:  # サイトスクショ→自前チャートの順
-        head = (f'<a href="{link}" target="_blank" rel="noopener" '
-                f'style="color:#345;text-decoration:none">{title} ↗</a>') if link else title
-        img_html += (f'<h3 style="margin:18px 0 6px;font-size:14px;color:#345">{head}</h3>'
-                     f'<img src="cid:{cid}" style="width:100%;max-width:760px;'
-                     f'border:1px solid #ddd" alt="{title}">')
+    for item in media:
+        head = _link(item["title"], item.get("url"))
+        img_html += f'<h3 style="margin:18px 0 6px;font-size:14px;color:#345">{head}</h3>'
+        if item["kind"] == "img":
+            img_html += (f'<img src="cid:{item["cid"]}" style="width:100%;max-width:760px;'
+                         f'border:1px solid #ddd" alt="{item["title"]}">')
+        else:  # table
+            img_html += item["html"]
 
     err_html = ""
     if errors:
@@ -650,11 +689,14 @@ def send_mail(subject, html, images):
     msg["To"] = to
     msg.attach(MIMEText(html, "html", "utf-8"))
 
-    for cid, _, path, _link in images:
-        with open(path, "rb") as f:
+    for item in images:
+        if item.get("kind") != "img":
+            continue
+        with open(item["path"], "rb") as f:
             img = MIMEImage(f.read())
-        img.add_header("Content-ID", f"<{cid}>")
-        img.add_header("Content-Disposition", "inline", filename=f"{cid}.png")
+        img.add_header("Content-ID", f"<{item['cid']}>")
+        img.add_header("Content-Disposition", "inline",
+                       filename=f"{item['cid']}.png")
         msg.attach(img)
 
     ctx = ssl.create_default_context()
@@ -714,36 +756,40 @@ def main():
 
     if mock:
         p, ind = mock_data()
-        charts, shots, asof = [], [], NOW.strftime("%m/%d")
+        media, asof = [], NOW.strftime("%m/%d")
     else:
         p, asof = fetch_prices()
         for name, d in p.items():
             if d is None:
                 errors.append(f"{name}: yfinance取得失敗")
-        charts = make_charts(errors)
         ind = fetch_indicators_requests(errors)
-        ind, shots = playwright_capture(errors, ind)
+        ind, media = playwright_capture(errors, ind)
 
-    html = build_html(p, ind, charts, shots, errors, asof)
+    html = build_html(p, ind, media, errors, asof)
 
     # --- サイト出力 (GitHub Pages用) ---
     import shutil
     site = Path("site")
     site.mkdir(exist_ok=True)
     page = html
-    for cid, _, path, _link in charts + shots:
-        page = page.replace(f"cid:{cid}", path.name)
-        shutil.copy(path, site / path.name)
+    n_img = n_tbl = 0
+    for item in media:
+        if item["kind"] == "img":
+            page = page.replace(f"cid:{item['cid']}", item["path"].name)
+            shutil.copy(item["path"], site / item["path"].name)
+            n_img += 1
+        else:
+            n_tbl += 1
     (site / "index.html").write_text(page, encoding="utf-8")
     print(f"サイト生成: site/index.html")
-    print(f"チャート{len(charts)}枚 / スクショ{len(shots)}枚 / エラー{len(errors)}件")
+    print(f"画像{n_img}枚 / 自前表{n_tbl}個 / エラー{len(errors)}件")
     for e in errors:
         print(" -", e)
 
     # --- メール送信 (SEND_MAIL=1 のときのみ) ---
     if os.environ.get("SEND_MAIL") == "1" and not mock:
         subject = f"【朝刊】ざっくり市況ビュー {NOW.strftime('%m/%d')}"
-        send_mail(subject, html, charts + shots)
+        send_mail(subject, html, media)
         print("--- メール送信完了 ---")
 
 
