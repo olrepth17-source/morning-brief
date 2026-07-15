@@ -114,7 +114,7 @@ def make_charts(errors):
                 mav=(25, 75), figsize=(8, 4.2), tight_layout=True,
                 title=title_en, savefig=dict(fname=str(path), dpi=110),
             )
-            results.append((cid, title_jp, path))
+            results.append((cid, title_jp, path, None))
         except Exception as e:
             errors.append(f"チャート生成({title_jp}): {type(e).__name__}: {e}")
     return results
@@ -129,19 +129,29 @@ def make_charts(errors):
 #   wait_ms:   JS描画待ち時間
 SHOT_TARGETS = [
     dict(url="https://sekai-kabuka.com/pc-index.html",
-         cid="dash_world", title="世界の株価 ダッシュボード (sekai-kabuka.com)",
+         cid="dash_world", title="世界の株価 ダッシュボード",
          selectors=[None], viewport=(980, 1500), wait_ms=10000),
-    dict(url="https://nikkei225jp.com/data/touraku.php",
-         cid="touraku_table", title="騰落レシオ (nikkei225jp.com)",
+    dict(url="https://nikkei225jp.com/data/sinyou.php",
+         cid="sinyou", title="信用評価損益率・信用残",
          selectors=["largest-table", None], viewport=(1280, 1200), wait_ms=12000),
-    dict(url="https://nikkei225jp.com/data/futures.php",
-         cid="futures_tekuchi", title="先物手口 (nikkei225jp.com)",
-         selectors=[None], viewport=(1280, 1500), wait_ms=12000),
     dict(url="https://nikkei225jp.com/data/karauri.php",
-         cid="karauri", title="空売り比率 (nikkei225jp.com)",
-         selectors=[None], viewport=(1280, 1200), wait_ms=12000),
+         cid="karauri", title="空売り比率 90営業日",
+         selectors=["largest-table", None], viewport=(1280, 1200), wait_ms=12000),
+    dict(url="https://nikkei225jp.com/data/touraku.php",
+         cid="touraku_table", title="騰落レシオ 90営業日",
+         selectors=["largest-table", None], viewport=(1280, 1200), wait_ms=12000),
+    # 価格帯別 外資系バイアス: 先物手口ページ→オプション手口ページの順で探す
+    # (パネルが見つからなければ掲載しない: fallback_viewport=False)
+    dict(url="https://nikkei225jp.com/data/futures.php",
+         cid="bias_fut", title="価格帯別 外資系バイアス(週次)",
+         selectors=["panel:価格帯別"], viewport=(1280, 1600), wait_ms=12000,
+         fallback_viewport=False),
+    dict(url="https://nikkei225jp.com/data/option.php",
+         cid="bias_opt", title="価格帯別 外資系バイアス(週次)",
+         selectors=["panel:価格帯別"], viewport=(1280, 1600), wait_ms=12000,
+         fallback_viewport=False, skip_if=["bias_fut"]),
     dict(url="https://finviz.com/map.ashx?t=sec",
-         cid="finviz_map", title="S&P500 ヒートマップ (finviz)",
+         cid="finviz_map", title="S&P500 ヒートマップ",
          selectors=["#map", ".map", "canvas", None], viewport=(1280, 900), wait_ms=6000),
 ]
 
@@ -155,27 +165,48 @@ _LARGEST_TABLE_JS = """() => {
     return best;
 }"""
 
+# ラベル文字列を含む「最小の妥当サイズパネル」を探す(Xボタン付きパネルの切り出し用)
+_PANEL_JS = """(label) => {
+    let best = null, area = Infinity;
+    document.querySelectorAll('div, table, section').forEach(el => {
+        if (!el.innerText || !el.innerText.includes(label)) return;
+        const r = el.getBoundingClientRect();
+        const a = r.width * r.height;
+        if (r.width >= 400 && r.height >= 250 && a < area) { area = a; best = el; }
+    });
+    return best;
+}"""
+
 # 表に日付らしき文字列(例 2026/07/15, 2026-07-15)が現れるまで待つ
 _DATE_READY_JS = "() => /20\\d\\d[\\/\\-]\\d{1,2}[\\/\\-]\\d{1,2}/.test(document.body.innerText)"
 
 
-def _shoot(page, path, selectors):
-    """セレクタ候補を順に試して要素スクショ。全滅ならビューポート撮影"""
+def _shoot(page, path, selectors, fallback_viewport=True):
+    """セレクタ候補を順に試して要素スクショ。
+    "largest-table"=最大のtable、"panel:ラベル"=ラベルを含む最小パネル、None=ビューポート。
+    全滅時: fallback_viewport=Trueならビューポート撮影、Falseなら撮影しない(False返し)"""
     for sel in selectors:
         try:
             if sel is None:
                 page.screenshot(path=str(path))
-                return
+                return True
             if sel == "largest-table":
                 el = page.evaluate_handle(_LARGEST_TABLE_JS).as_element()
+            elif sel.startswith("panel:"):
+                el = page.evaluate_handle(_PANEL_JS, sel[6:]).as_element()
             else:
                 el = page.query_selector(sel)
             if el:
+                el.scroll_into_view_if_needed()
+                page.wait_for_timeout(500)
                 el.screenshot(path=str(path))
-                return
+                return True
         except Exception:
             continue
-    page.screenshot(path=str(path))
+    if fallback_viewport:
+        page.screenshot(path=str(path))
+        return True
+    return False
 
 
 def _extract_indicator(text, labels, lo=None, hi=None):
@@ -265,7 +296,11 @@ def playwright_capture(errors, indicators=None):
         )
 
         # --- 設定リストのスクショを順に撮影 ---
+        done = set()
         for t in SHOT_TARGETS:
+            # skip_if: 指定cidが撮影済みならこの対象はスキップ(代替ソース用)
+            if any(c in done for c in t.get("skip_if", [])):
+                continue
             try:
                 page = ctx.new_page()
                 page.set_viewport_size(
@@ -279,8 +314,12 @@ def playwright_capture(errors, indicators=None):
                         pass  # 出なくても続行(固定待機でカバー)
                 page.wait_for_timeout(t["wait_ms"])
                 path = WORKDIR / f"{t['cid']}.png"
-                _shoot(page, path, t["selectors"])
-                shots.append((t["cid"], t["title"], path))
+                if _shoot(page, path, t["selectors"],
+                          t.get("fallback_viewport", True)):
+                    shots.append((t["cid"], t["title"], path, t["url"]))
+                    done.add(t["cid"])
+                else:
+                    errors.append(f"スクショ({t['title']}): 対象パネルが見つからずスキップ")
 
                 # ついでに数値抽出(該当ページのみ)
                 if "touraku" in t["url"] and indicators["touraku"] is None:
@@ -432,10 +471,17 @@ def _row_html(name, d):
             f"{arrow(d['pct'])} {d['chg']:+,.{d['digits']}f} ({d['pct']:+.2f}%)</td></tr>")
 
 
-def _section(title, names, p):
+def _link(title, url):
+    if not url:
+        return title
+    return (f'<a href="{url}" target="_blank" rel="noopener" '
+            f'style="color:inherit;text-decoration:none">{title} ↗</a>')
+
+
+def _section(title, names, p, url=None):
     rows = "".join(_row_html(n, p.get(n)) for n in names)
     return (f'<h3 style="margin:18px 0 6px;border-left:4px solid #345;'
-            f'padding-left:8px;font-size:15px">{title}</h3>'
+            f'padding-left:8px;font-size:15px">{_link(title, url)}</h3>'
             f'<table style="border-collapse:collapse;font-size:13px;width:100%;'
             f'max-width:560px">{rows}</table>')
 
@@ -448,11 +494,11 @@ def build_html(p, ind, charts, shots, errors, asof="?"):
 
     ind_table = (
         '<table style="border-collapse:collapse;font-size:13px">'
-        f'<tr><td style="padding:3px 8px">日経VI</td>'
+        f'<tr><td style="padding:3px 8px">{_link("日経VI", "https://stock-marketdata.com/vi.html")}</td>'
         f'<td style="padding:3px 8px;font-weight:bold">{fmt(ind["nikkei_vi"], ".2f")}</td></tr>'
-        f'<tr><td style="padding:3px 8px">騰落レシオ(25日)</td>'
+        f'<tr><td style="padding:3px 8px">{_link("騰落レシオ(25日)", "https://nikkei225jp.com/data/touraku.php")}</td>'
         f'<td style="padding:3px 8px;font-weight:bold">{fmt(ind["touraku"], ".1f")}</td></tr>'
-        f'<tr><td style="padding:3px 8px">空売り比率(前営業日)</td>'
+        f'<tr><td style="padding:3px 8px">{_link("空売り比率(前営業日)", "https://nikkei225jp.com/data/karauri.php")}</td>'
         f'<td style="padding:3px 8px;font-weight:bold">'
         f'{fmt(ind["short_ratio"], ".1f")}{"%" if ind["short_ratio"] is not None else ""}</td></tr>'
         "</table>"
@@ -462,9 +508,11 @@ def build_html(p, ind, charts, shots, errors, asof="?"):
                        for c in comment_lines(p, ind))
 
     img_html = ""
-    for cid, title, _ in shots + charts:  # サイトスクショ→自前チャートの順
-        img_html += (f'<h3 style="margin:18px 0 6px;font-size:14px;color:#345">{title}</h3>'
-                     f'<img src="cid:{cid}" style="width:100%;max-width:640px;'
+    for cid, title, _, link in shots + charts:  # サイトスクショ→自前チャートの順
+        head = (f'<a href="{link}" target="_blank" rel="noopener" '
+                f'style="color:#345;text-decoration:none">{title} ↗</a>') if link else title
+        img_html += (f'<h3 style="margin:18px 0 6px;font-size:14px;color:#345">{head}</h3>'
+                     f'<img src="cid:{cid}" style="width:100%;max-width:760px;'
                      f'border:1px solid #ddd" alt="{title}">')
 
     err_html = ""
@@ -486,9 +534,9 @@ border-radius:8px">
 <h2 style="margin:0 0 2px;font-size:18px">ざっくり朝ビュー</h2>
 <div style="color:#888;font-size:12px">{date_str} {NOW.strftime('%H:%M')} JST 生成</div>
 
-{_section(f"米国市場({asof} 終値)", ["NYダウ", "S&P500", "NASDAQ", "SOX指数", "VIX"], p)}
-{_section("金利・為替・商品", ["米10年債利回り", "ドル円", "WTI原油", "金先物"], p)}
-{_section("日本株 手掛かり", ["CME日経先物(円建て)", "S&P500先物", "NASDAQ100先物"], p)}
+{_section(f"米国市場({asof} 終値)", ["NYダウ", "S&P500", "NASDAQ", "SOX指数", "VIX"], p, "https://sekai-kabuka.com/shisuu.html")}
+{_section("金利・為替・商品", ["米10年債利回り", "ドル円", "WTI原油", "金先物"], p, "https://nikkei225jp.com/fx/")}
+{_section("日本株 手掛かり", ["CME日経先物(円建て)", "S&P500先物", "NASDAQ100先物"], p, "https://nikkei225jp.com/cme/")}
 
 <h3 style="margin:18px 0 6px;border-left:4px solid #345;padding-left:8px;
 font-size:15px">市場内部指標</h3>
@@ -519,7 +567,7 @@ def send_mail(subject, html, images):
     msg["To"] = to
     msg.attach(MIMEText(html, "html", "utf-8"))
 
-    for cid, _, path in images:
+    for cid, _, path, _link in images:
         with open(path, "rb") as f:
             img = MIMEImage(f.read())
         img.add_header("Content-ID", f"<{cid}>")
@@ -573,7 +621,7 @@ def mock_charts():
              figsize=(8, 4.2), tight_layout=True,
              title="Nikkei 225 Futures [MOCK DATA]",
              savefig=dict(fname=str(path), dpi=110))
-    return [("chart_nikkei", "CME日経先物 (日足6ヶ月・25/75MA) [モック]", path)]
+    return [("chart_nikkei", "CME日経先物 (日足6ヶ月・25/75MA) [モック]", path, None)]
 
 
 # ============================================================
@@ -600,7 +648,7 @@ def main():
     site = Path("site")
     site.mkdir(exist_ok=True)
     page = html
-    for cid, _, path in charts + shots:
+    for cid, _, path, _link in charts + shots:
         page = page.replace(f"cid:{cid}", path.name)
         shutil.copy(path, site / path.name)
     (site / "index.html").write_text(page, encoding="utf-8")
