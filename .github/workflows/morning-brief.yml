@@ -1,0 +1,60 @@
+name: morning-brief
+
+on:
+  schedule:
+    # 22:40 UTC = 翌7:40 JST (月〜金のJST朝 = 日〜木のUTC夜)
+    # GitHub Actionsのcronは数分〜十数分遅延するため早めに設定
+    - cron: "40 22 * * 0-4"
+  workflow_dispatch: {}   # 手動実行用(テストに使う)
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install deps
+        run: |
+          pip install -r requirements.txt
+          playwright install --with-deps chromium
+
+      - name: Generate brief
+        run: python daily_brief.py
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload site
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+      # 失敗調査用: 中間生成物を保存
+      - name: Upload debug artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: brief-debug
+          path: _out/
+          retention-days: 5
