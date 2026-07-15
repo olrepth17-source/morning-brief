@@ -182,6 +182,29 @@ _PANEL2_JS = """(labels) => {
     return best;
 }"""
 
+# 対象要素の上部に重なるオーバーレイ(スクロール追従メニュー等)をDOMから完全削除
+# display:noneではなくremove(): サイトJSがスクロールイベントで再表示するのを防ぐ
+_KILL_OVERLAYS_JS = """(el) => {
+    const r = el.getBoundingClientRect();
+    let killed = 0;
+    document.querySelectorAll('body *').forEach(o => {
+        if (o === el || el.contains(o) || o.contains(el)) return;
+        const s = getComputedStyle(o);
+        const or = o.getBoundingClientRect();
+        if (or.width === 0 || or.height === 0) return;
+        // 対象要素の上端120px以内に重なっているか
+        const overlaps = or.bottom > r.top && or.top < r.top + 120 &&
+                         or.right > r.left && or.left < r.right;
+        if (!overlaps) return;
+        const z = parseInt(s.zIndex) || 0;
+        if (s.position === 'fixed' || s.position === 'sticky' ||
+            (s.position === 'absolute' && z >= 5) || z >= 100) {
+            o.remove(); killed++;
+        }
+    });
+    return killed;
+}"""
+
 # fixed/sticky要素(追従メニューバー等)を非表示化: 要素スクショへの被り込み防止
 _HIDE_STICKY_JS = """() => {
     document.querySelectorAll('*').forEach(el => {
@@ -250,6 +273,13 @@ def _shoot(page, path, selectors, fallback_viewport=True):
             if el:
                 el.scroll_into_view_if_needed()
                 page.wait_for_timeout(500)
+                # スクロールでメニューバーが再表示されるサイトがあるため、
+                # スクロール後にオーバーレイをDOMから削除してから撮影する
+                try:
+                    page.evaluate(_KILL_OVERLAYS_JS, el)
+                    page.wait_for_timeout(200)
+                except Exception:
+                    pass
                 el.screenshot(path=str(path))
                 return True
         except Exception:
