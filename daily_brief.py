@@ -128,18 +128,21 @@ def make_charts(errors):
 #   viewport:  (幅, 高さ)。サイトのレイアウトに合わせる
 #   wait_ms:   JS描画待ち時間
 SHOT_TARGETS = [
+    # extract=(指標キー, 表ヘッダーのキーワード): 撮影した表から数値も取得する
     dict(url="https://sekai-kabuka.com/pc-index.html",
          cid="dash_world", title="世界の株価 ダッシュボード",
-         selectors=[None], viewport=(980, 1500), wait_ms=10000),
+         selectors=["panel2:日経平均|台湾", None], viewport=(1000, 1800), wait_ms=10000),
     dict(url="https://nikkei225jp.com/data/sinyou.php",
          cid="sinyou", title="信用評価損益率・信用残",
-         selectors=["largest-table", None], viewport=(1280, 1200), wait_ms=12000),
+         selectors=["largest-table", None], viewport=(1280, 1400), wait_ms=12000),
     dict(url="https://nikkei225jp.com/data/karauri.php",
          cid="karauri", title="空売り比率 90営業日",
-         selectors=["largest-table", None], viewport=(1280, 1200), wait_ms=12000),
+         selectors=["largest-table", None], viewport=(1280, 1400), wait_ms=12000,
+         extract=("short_ratio", "合計")),
     dict(url="https://nikkei225jp.com/data/touraku.php",
          cid="touraku_table", title="騰落レシオ 90営業日",
-         selectors=["largest-table", None], viewport=(1280, 1200), wait_ms=12000),
+         selectors=["largest-table", None], viewport=(1280, 1400), wait_ms=12000,
+         extract=("touraku", "25日")),
     # 価格帯別 外資系バイアス: 先物手口ページ→オプション手口ページの順で探す
     # (パネルが見つからなければ掲載しない: fallback_viewport=False)
     dict(url="https://nikkei225jp.com/data/futures.php",
@@ -163,6 +166,52 @@ _LARGEST_TABLE_JS = """() => {
         if (a > area && r.width > 300) { area = a; best = t; }
     });
     return best;
+}"""
+
+# 2つのラベルを両方含む最小コンテナを探す(パネルグリッド全景の切り出し用)
+_PANEL2_JS = """(labels) => {
+    const [a, b] = labels.split('|');
+    let best = null, area = Infinity;
+    document.querySelectorAll('div, table, section, main').forEach(el => {
+        const t = el.innerText || '';
+        if (!t.includes(a) || !t.includes(b)) return;
+        const r = el.getBoundingClientRect();
+        const ar = r.width * r.height;
+        if (r.width >= 600 && r.height >= 400 && ar < area) { area = ar; best = el; }
+    });
+    return best;
+}"""
+
+# fixed/sticky要素(追従メニューバー等)を非表示化: 要素スクショへの被り込み防止
+_HIDE_STICKY_JS = """() => {
+    document.querySelectorAll('*').forEach(el => {
+        const s = getComputedStyle(el);
+        if (s.position === 'fixed' || s.position === 'sticky') {
+            el.style.setProperty('display', 'none', 'important');
+        }
+    });
+}"""
+
+# 表のヘッダー行からキーワード列を特定し、最初のデータ行の値を返す
+_TABLE_VALUE_JS = """(keyword) => {
+    for (const table of document.querySelectorAll('table')) {
+        const rows = [...table.querySelectorAll('tr')];
+        if (rows.length < 2) continue;
+        // ヘッダー行は先頭3行から探す
+        for (let h = 0; h < Math.min(3, rows.length - 1); h++) {
+            const headers = [...rows[h].querySelectorAll('th,td')].map(c => c.innerText);
+            const idx = headers.findIndex(x => x.includes(keyword));
+            if (idx < 0) continue;
+            for (let r = h + 1; r < Math.min(rows.length, h + 4); r++) {
+                const cells = [...rows[r].querySelectorAll('th,td')].map(c => c.innerText.trim());
+                if (cells.length > idx) {
+                    const v = parseFloat(cells[idx].replace(/,/g, ''));
+                    if (!isNaN(v)) return v;
+                }
+            }
+        }
+    }
+    return null;
 }"""
 
 # ラベル文字列を含む「最小の妥当サイズパネル」を探す(Xボタン付きパネルの切り出し用)
@@ -194,6 +243,8 @@ def _shoot(page, path, selectors, fallback_viewport=True):
                 el = page.evaluate_handle(_LARGEST_TABLE_JS).as_element()
             elif sel.startswith("panel:"):
                 el = page.evaluate_handle(_PANEL_JS, sel[6:]).as_element()
+            elif sel.startswith("panel2:"):
+                el = page.evaluate_handle(_PANEL2_JS, sel[7:]).as_element()
             else:
                 el = page.query_selector(sel)
             if el:
@@ -224,24 +275,6 @@ def _extract_indicator(text, labels, lo=None, hi=None):
     return None
 
 
-# 騰落レシオ表の最新行から「騰落レシオ(25日)」列を取得するJS
-_TOURAKU_JS = """() => {
-    for (const table of document.querySelectorAll('table')) {
-        const rows = table.querySelectorAll('tr');
-        if (rows.length < 2) continue;
-        const headers = [...rows[0].querySelectorAll('th,td')].map(c => c.innerText);
-        const idx = headers.findIndex(h => h.includes('25'));
-        if (idx < 0) continue;
-        const cells = [...rows[1].querySelectorAll('th,td')].map(c => c.innerText.trim());
-        if (cells.length > idx) {
-            const v = parseFloat(cells[idx].replace(/,/g, ''));
-            if (!isNaN(v)) return v;
-        }
-    }
-    return null;
-}"""
-
-
 # 各指標の妥当性レンジ(誤爆防止)
 IND_RANGE = {"nikkei_vi": (10, 90), "touraku": (40, 200), "short_ratio": (15, 70)}
 
@@ -251,25 +284,39 @@ def fetch_indicators_requests(errors):
     ページ内の最初のデータ行(=最新営業日)の値を、妥当性レンジで検証して採用"""
     import requests
     out = {"nikkei_vi": None, "touraku": None, "short_ratio": None}
+    # 日経VI: 日経公式インデックスサイト(静的HTML)を第一ソースに
+    try:
+        r = requests.get("https://indexes.nikkei.co.jp/nkave/index/profile?idx=nk225vi",
+                         headers=UA, timeout=25)
+        r.raise_for_status()
+        lo, hi = IND_RANGE["nikkei_vi"]
+        for m in re.finditer(r"([\d,]+\.\d+)", r.text):
+            v = float(m.group(1).replace(",", ""))
+            if lo <= v <= hi:
+                out["nikkei_vi"] = v
+                break
+    except Exception as e:
+        errors.append(f"nikkei_vi取得(日経公式): {type(e).__name__}: {e}")
+
+    # 補助ソース: stock-marketdata(失敗しても後段のスクショ表抽出でカバーするためエラー欄非表示)
     srcs = [
         ("short_ratio", "https://stock-marketdata.com/karauri.html"),
         ("nikkei_vi",   "https://stock-marketdata.com/vi.html"),
     ]
     for key, url in srcs:
+        if out[key] is not None:
+            continue
         lo, hi = IND_RANGE[key]
         try:
             r = requests.get(url, headers=UA, timeout=25)
             r.raise_for_status()
-            # 「2026/07/14 | 34.5 | ...」形式: 日付直後の最初のレンジ内数値
             for m in re.finditer(r"20\d{2}/\d{2}/\d{2}\D{0,60}?(\d{1,3}(?:\.\d+)?)", r.text):
                 v = float(m.group(1))
                 if lo <= v <= hi:
                     out[key] = v
                     break
-            if out[key] is None:
-                errors.append(f"{key}: stock-marketdataの表から妥当値を検出できず")
-        except Exception as e:
-            errors.append(f"{key}取得(stock-marketdata): {type(e).__name__}: {e}")
+        except Exception:
+            pass
     return out
 
 
@@ -313,6 +360,12 @@ def playwright_capture(errors, indicators=None):
                     except Exception:
                         pass  # 出なくても続行(固定待機でカバー)
                 page.wait_for_timeout(t["wait_ms"])
+                # 追従メニューバー等を非表示化してから撮影(表の先頭行への被り防止)
+                try:
+                    page.evaluate(_HIDE_STICKY_JS)
+                    page.wait_for_timeout(300)
+                except Exception:
+                    pass
                 path = WORKDIR / f"{t['cid']}.png"
                 if _shoot(page, path, t["selectors"],
                           t.get("fallback_viewport", True)):
@@ -321,19 +374,19 @@ def playwright_capture(errors, indicators=None):
                 else:
                     errors.append(f"スクショ({t['title']}): 対象パネルが見つからずスキップ")
 
+                # 撮影した表から数値も取得(extract設定がある対象のみ)
+                if "extract" in t:
+                    key, keyword = t["extract"]
+                    if indicators.get(key) is None:
+                        try:
+                            v = page.evaluate(_TABLE_VALUE_JS, keyword)
+                            lo, hi = IND_RANGE[key]
+                            if v is not None and lo <= float(v) <= hi:
+                                indicators[key] = float(v)
+                        except Exception:
+                            pass
+
                 # ついでに数値抽出(該当ページのみ)
-                if "touraku" in t["url"] and indicators["touraku"] is None:
-                    try:
-                        v = page.evaluate(_TOURAKU_JS)
-                        lo, hi = IND_RANGE["touraku"]
-                        if v and lo <= float(v) <= hi:
-                            indicators["touraku"] = float(v)
-                    except Exception:
-                        pass
-                if "karauri" in t["url"] and indicators["short_ratio"] is None:
-                    indicators["short_ratio"] = _extract_indicator(
-                        page.inner_text("body"), ["空売り比率", "空売比率"],
-                        *IND_RANGE["short_ratio"])
                 page.close()
             except Exception as e:
                 errors.append(f"スクショ({t['title']}): {type(e).__name__}: {e}")
