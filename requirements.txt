@@ -1,7 +1,4 @@
 yfinance>=0.2.50
 pandas
-numpy
-matplotlib
-mplfinance
-playwright
 requests
+playwright

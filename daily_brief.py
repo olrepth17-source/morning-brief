@@ -49,21 +49,19 @@ TICKERS = [
     ("NQ=F",   "NASDAQ100先物", 1, ""),
 ]
 
-# チャート生成対象 (ticker, HTML見出し(日本語), PNG内タイトル(英語), cid)
-# PNG内は英語: 実行環境(GitHub Actions/Ubuntu)に日本語フォントがないため
-CHART_TARGETS = [
-    ("NIY=F", "CME日経先物 (日足6ヶ月・25/75MA)", "Nikkei 225 Futures CME (Daily 6M)", "chart_nikkei"),
-    ("^GSPC", "S&P500 (日足6ヶ月・25/75MA)",      "S&P 500 (Daily 6M)",               "chart_spx"),
-    ("^SOX",  "SOX指数 (日足6ヶ月・25/75MA)",     "PHLX Semiconductor SOX (Daily 6M)", "chart_sox"),
-    ("JPY=X", "ドル円 (日足6ヶ月・25/75MA)",       "USD/JPY (Daily 6M)",               "chart_usdjpy"),
-]
+# 自前ローソク足チャートの生成対象。現在は無効(サイトスクショで代替)。
+# 復活させたい場合は下記形式で追加:
+#   ("NIY=F", "CME日経先物 (日足6ヶ月・25/75MA)", "Nikkei 225 Futures CME (Daily 6M)", "chart_nikkei"),
+CHART_TARGETS = []
 
 
 def fetch_prices():
+    """返り値: (指標dict, 基準日文字列)"""
     import yfinance as yf
     out = {}
+    asof = None
     symbols = [t[0] for t in TICKERS]
-    data = yf.download(symbols, period="7d", interval="1d",
+    data = yf.download(symbols, period="10d", interval="1d",
                        group_by="ticker", auto_adjust=False,
                        progress=False, threads=True)
     for sym, name, digits, unit in TICKERS:
@@ -74,9 +72,12 @@ def fetch_prices():
             chg = last - prev
             out[name] = dict(last=last, chg=chg, pct=chg / prev * 100,
                              digits=digits, unit=unit)
+            d = df.index[-1]
+            if asof is None or d > asof:
+                asof = d
         except Exception:
             out[name] = None
-    return out
+    return out, asof.strftime("%m/%d") if asof is not None else "?"
 
 
 # ============================================================
@@ -92,6 +93,8 @@ def _normalize_ohlc(df):
 
 def make_charts(errors):
     """CHART_TARGETSのローソク足PNGを生成。返り値: [(cid, タイトル, パス)]"""
+    if not CHART_TARGETS:
+        return []
     import yfinance as yf
     import matplotlib
     matplotlib.use("Agg")
@@ -120,19 +123,26 @@ def make_charts(errors):
 # ============================================================
 # 3. Playwright: サイトスクショ + 内部指標抽出
 # ============================================================
-# スクショ対象の設定。(url, セレクタ候補リスト, cid, メール内タイトル)
-# セレクタ候補は先頭から順に試行。"largest-table"=ページ内最大のtable要素、
-# None=ビューポート全体。対象を増減したい場合はここを編集する。
+# スクショ対象の設定。増減したい場合はここを編集する。
+#   selectors: 先頭から順に試行。"largest-table"=ページ内最大のtable、None=ビューポート全体
+#   viewport:  (幅, 高さ)。サイトのレイアウトに合わせる
+#   wait_ms:   JS描画待ち時間
 SHOT_TARGETS = [
-    ("https://nikkei225jp.com/",
-     [None],                     # 世界の株価: 冒頭のパネルグリッドをビューポートで撮る
-     "dash_world", "世界の株価 ダッシュボード (nikkei225jp.com)"),
-    ("https://nikkei225jp.com/data/touraku.php",
-     ["largest-table", None],    # 騰落レシオ時系列表
-     "touraku_table", "騰落レシオ 時系列 (nikkei225jp.com)"),
-    ("https://finviz.com/map.ashx?t=sec",
-     ["#map", ".map", "canvas", None],
-     "finviz_map", "S&P500 ヒートマップ (finviz)"),
+    dict(url="https://sekai-kabuka.com/pc-index.html",
+         cid="dash_world", title="世界の株価 ダッシュボード (sekai-kabuka.com)",
+         selectors=[None], viewport=(980, 1500), wait_ms=10000),
+    dict(url="https://nikkei225jp.com/data/touraku.php",
+         cid="touraku_table", title="騰落レシオ (nikkei225jp.com)",
+         selectors=["largest-table", None], viewport=(1280, 1200), wait_ms=12000),
+    dict(url="https://nikkei225jp.com/data/futures.php",
+         cid="futures_tekuchi", title="先物手口 (nikkei225jp.com)",
+         selectors=[None], viewport=(1280, 1500), wait_ms=12000),
+    dict(url="https://nikkei225jp.com/data/karauri.php",
+         cid="karauri", title="空売り比率 (nikkei225jp.com)",
+         selectors=[None], viewport=(1280, 1200), wait_ms=12000),
+    dict(url="https://finviz.com/map.ashx?t=sec",
+         cid="finviz_map", title="S&P500 ヒートマップ (finviz)",
+         selectors=["#map", ".map", "canvas", None], viewport=(1280, 900), wait_ms=6000),
 ]
 
 _LARGEST_TABLE_JS = """() => {
@@ -144,6 +154,9 @@ _LARGEST_TABLE_JS = """() => {
     });
     return best;
 }"""
+
+# 表に日付らしき文字列(例 2026/07/15, 2026-07-15)が現れるまで待つ
+_DATE_READY_JS = "() => /20\\d\\d[\\/\\-]\\d{1,2}[\\/\\-]\\d{1,2}/.test(document.body.innerText)"
 
 
 def _shoot(page, path, selectors):
@@ -165,15 +178,18 @@ def _shoot(page, path, selectors):
     page.screenshot(path=str(path))
 
 
-def _extract_indicator(text, labels):
-    """ページテキストからラベル近傍の数値を拾う。labelsは候補ラベルのリスト"""
+def _extract_indicator(text, labels, lo=None, hi=None):
+    """ページテキストからラベル近傍の数値を拾う。lo/hiで妥当性レンジを指定し、
+    レンジ外の候補(例: ラベルの隣に株価が来ているケース)は読み飛ばす"""
     for label in labels:
-        m = re.search(re.escape(label) + r"[^0-9\-]{0,60}?(-?\d{1,3}(?:,\d{3})*(?:\.\d+)?)", text)
-        if m:
+        for m in re.finditer(re.escape(label) +
+                             r"[^0-9\-]{0,60}?(-?\d{1,3}(?:,\d{3})*(?:\.\d+)?)", text):
             try:
-                return float(m.group(1).replace(",", ""))
+                v = float(m.group(1).replace(",", ""))
             except ValueError:
                 continue
+            if (lo is None or v >= lo) and (hi is None or v <= hi):
+                return v
     return None
 
 
@@ -195,9 +211,42 @@ _TOURAKU_JS = """() => {
 }"""
 
 
-def playwright_capture(errors):
-    """返り値: (indicators dict, screenshots [(cid, タイトル, パス)])"""
-    indicators = {"nikkei_vi": None, "touraku": None, "short_ratio": None}
+# 各指標の妥当性レンジ(誤爆防止)
+IND_RANGE = {"nikkei_vi": (10, 90), "touraku": (40, 200), "short_ratio": (15, 70)}
+
+
+def fetch_indicators_requests(errors):
+    """stock-marketdata.comのサーバーレンダリング済み時系列表から内部指標を取得。
+    ページ内の最初のデータ行(=最新営業日)の値を、妥当性レンジで検証して採用"""
+    import requests
+    out = {"nikkei_vi": None, "touraku": None, "short_ratio": None}
+    srcs = [
+        ("short_ratio", "https://stock-marketdata.com/karauri.html"),
+        ("nikkei_vi",   "https://stock-marketdata.com/vi.html"),
+    ]
+    for key, url in srcs:
+        lo, hi = IND_RANGE[key]
+        try:
+            r = requests.get(url, headers=UA, timeout=25)
+            r.raise_for_status()
+            # 「2026/07/14 | 34.5 | ...」形式: 日付直後の最初のレンジ内数値
+            for m in re.finditer(r"20\d{2}/\d{2}/\d{2}\D{0,60}?(\d{1,3}(?:\.\d+)?)", r.text):
+                v = float(m.group(1))
+                if lo <= v <= hi:
+                    out[key] = v
+                    break
+            if out[key] is None:
+                errors.append(f"{key}: stock-marketdataの表から妥当値を検出できず")
+        except Exception as e:
+            errors.append(f"{key}取得(stock-marketdata): {type(e).__name__}: {e}")
+    return out
+
+
+def playwright_capture(errors, indicators=None):
+    """返り値: (indicators dict, screenshots [(cid, タイトル, パス)])
+    indicators: 既に取得済みの値(None項目のみPlaywrightで補完する)"""
+    if indicators is None:
+        indicators = {"nikkei_vi": None, "touraku": None, "short_ratio": None}
     shots = []
     try:
         from playwright.sync_api import sync_playwright
@@ -209,7 +258,6 @@ def playwright_capture(errors):
         browser = pw.chromium.launch(
             args=["--disable-blink-features=AutomationControlled"])
         ctx = browser.new_context(
-            viewport={"width": 1380, "height": 1000},
             user_agent=("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                         "AppleWebKit/537.36 (KHTML, like Gecko) "
                         "Chrome/126.0 Safari/537.36"),
@@ -217,47 +265,62 @@ def playwright_capture(errors):
         )
 
         # --- 設定リストのスクショを順に撮影 ---
-        for url, selectors, cid, title in SHOT_TARGETS:
+        for t in SHOT_TARGETS:
             try:
                 page = ctx.new_page()
-                page.goto(url, timeout=45000, wait_until="domcontentloaded")
-                page.wait_for_timeout(8000)  # JS描画待ち(チャート系サイトは長め)
-                path = WORKDIR / f"{cid}.png"
-                _shoot(page, path, selectors)
-                shots.append((cid, title, path))
+                page.set_viewport_size(
+                    {"width": t["viewport"][0], "height": t["viewport"][1]})
+                page.goto(t["url"], timeout=45000, wait_until="domcontentloaded")
+                # データ系ページは日付文字列の出現(=表の描画完了)を待つ
+                if "/data/" in t["url"]:
+                    try:
+                        page.wait_for_function(_DATE_READY_JS, timeout=20000)
+                    except Exception:
+                        pass  # 出なくても続行(固定待機でカバー)
+                page.wait_for_timeout(t["wait_ms"])
+                path = WORKDIR / f"{t['cid']}.png"
+                _shoot(page, path, t["selectors"])
+                shots.append((t["cid"], t["title"], path))
 
                 # ついでに数値抽出(該当ページのみ)
-                if "touraku" in url:
+                if "touraku" in t["url"] and indicators["touraku"] is None:
                     try:
                         v = page.evaluate(_TOURAKU_JS)
-                        if v:
+                        lo, hi = IND_RANGE["touraku"]
+                        if v and lo <= float(v) <= hi:
                             indicators["touraku"] = float(v)
                     except Exception:
                         pass
-                if url.rstrip("/").endswith("nikkei225jp.com"):
-                    body = page.inner_text("body")
-                    indicators["nikkei_vi"] = indicators["nikkei_vi"] or \
-                        _extract_indicator(body, ["日経VI", "日経平均VI", "VI指数"])
+                if "karauri" in t["url"] and indicators["short_ratio"] is None:
+                    indicators["short_ratio"] = _extract_indicator(
+                        page.inner_text("body"), ["空売り比率", "空売比率"],
+                        *IND_RANGE["short_ratio"])
                 page.close()
             except Exception as e:
-                errors.append(f"スクショ({title}): {type(e).__name__}: {e}")
+                errors.append(f"スクショ({t['title']}): {type(e).__name__}: {e}")
 
-        # --- 内部指標の抽出(日本市況ページ) ---
+        # --- 内部指標のフォールバック抽出(日本市況ページ、未取得がある場合のみ) ---
         try:
+            if all(v is not None for v in indicators.values()):
+                raise StopIteration  # 全て取得済み
             page = ctx.new_page()
+            page.set_viewport_size({"width": 1280, "height": 1000})
             page.goto("https://nikkei225jp.com/chart/", timeout=45000,
                       wait_until="domcontentloaded")
-            page.wait_for_timeout(8000)
+            page.wait_for_timeout(10000)
             body_text = page.inner_text("body")
             if indicators["nikkei_vi"] is None:
                 indicators["nikkei_vi"] = _extract_indicator(
-                    body_text, ["日経VI", "日経平均VI", "VI指数"])
+                    body_text, ["日経VI", "日経平均VI", "VI指数"], *IND_RANGE["nikkei_vi"])
             if indicators["touraku"] is None:
                 indicators["touraku"] = _extract_indicator(
-                    body_text, ["騰落レシオ", "騰落ﾚｼｵ"])
-            indicators["short_ratio"] = _extract_indicator(
-                body_text, ["空売り比率", "空売比率"])
+                    body_text, ["騰落レシオ", "騰落ﾚｼｵ"], *IND_RANGE["touraku"])
+            if indicators["short_ratio"] is None:
+                indicators["short_ratio"] = _extract_indicator(
+                    body_text, ["空売り比率", "空売比率"], *IND_RANGE["short_ratio"])
             page.close()
+        except StopIteration:
+            pass
         except Exception as e:
             errors.append(f"nikkei225jp抽出: {type(e).__name__}: {e}")
 
@@ -377,7 +440,7 @@ def _section(title, names, p):
             f'max-width:560px">{rows}</table>')
 
 
-def build_html(p, ind, charts, shots, errors):
+def build_html(p, ind, charts, shots, errors, asof="?"):
     date_str = NOW.strftime("%Y/%m/%d (%a)")
 
     def fmt(v, spec, na="N/A"):
@@ -423,7 +486,7 @@ border-radius:8px">
 <h2 style="margin:0 0 2px;font-size:18px">ざっくり朝ビュー</h2>
 <div style="color:#888;font-size:12px">{date_str} {NOW.strftime('%H:%M')} JST 生成</div>
 
-{_section("米国市場(前日終値)", ["NYダウ", "S&P500", "NASDAQ", "SOX指数", "VIX"], p)}
+{_section(f"米国市場({asof} 終値)", ["NYダウ", "S&P500", "NASDAQ", "SOX指数", "VIX"], p)}
 {_section("金利・為替・商品", ["米10年債利回り", "ドル円", "WTI原油", "金先物"], p)}
 {_section("日本株 手掛かり", ["CME日経先物(円建て)", "S&P500先物", "NASDAQ100先物"], p)}
 
@@ -520,16 +583,17 @@ def main():
 
     if mock:
         p, ind = mock_data()
-        charts, shots = mock_charts(), []
+        charts, shots, asof = [], [], NOW.strftime("%m/%d")
     else:
-        p = fetch_prices()
+        p, asof = fetch_prices()
         for name, d in p.items():
             if d is None:
                 errors.append(f"{name}: yfinance取得失敗")
         charts = make_charts(errors)
-        ind, shots = playwright_capture(errors)
+        ind = fetch_indicators_requests(errors)
+        ind, shots = playwright_capture(errors, ind)
 
-    html = build_html(p, ind, charts, shots, errors)
+    html = build_html(p, ind, charts, shots, errors, asof)
 
     # --- サイト出力 (GitHub Pages用) ---
     import shutil
