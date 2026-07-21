@@ -31,6 +31,10 @@ NOW = datetime.now(JST)
 WORKDIR = Path("./_out")
 WORKDIR.mkdir(exist_ok=True)
 
+UA = {"User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                     "AppleWebKit/537.36 (KHTML, like Gecko) "
+                     "Chrome/126.0 Safari/537.36")}
+
 # ============================================================
 # 1. 数値系 (yfinance)
 # ============================================================
@@ -72,9 +76,11 @@ def fetch_prices():
             chg = last - prev
             out[name] = dict(last=last, chg=chg, pct=chg / prev * 100,
                              digits=digits, unit=unit)
-            d = df.index[-1]
-            if asof is None or d > asof:
-                asof = d
+            # 基準日は米国株指数のみで判定(為替・先物は当日足が立つため除外)
+            if sym in ("^DJI", "^GSPC", "^IXIC"):
+                d = df.index[-1]
+                if asof is None or d > asof:
+                    asof = d
         except Exception:
             out[name] = None
     return out, asof.strftime("%m/%d") if asof is not None else "?"
@@ -161,6 +167,9 @@ SHOT_TARGETS = [
          cid="finviz_map", title="S&P500 ヒートマップ",
          selectors=["#map", ".map", "canvas", None], viewport=(1280, 900), wait_ms=6000),
 ]
+
+# 表に日付らしき文字列(例 2026/07/15, 2026-07-15)が現れるまで待つ
+_DATE_READY_JS = "() => /20\\d\\d[\\/\\-]\\d{1,2}[\\/\\-]\\d{1,2}/.test(document.body.innerText)"
 
 _LARGEST_TABLE_JS = """() => {
     let best = null, area = 0;
@@ -428,19 +437,34 @@ def playwright_capture(errors, indicators=None):
                     pass
 
                 captured = False
-                # 表モード: DOMから表データを読んで自前描画
+                # 表モード: DOMから表データを読んで自前描画(だめなら1回リロードして再試行)
                 if t.get("mode") == "table":
-                    try:
-                        data = page.evaluate(_TABLE_DATA_JS, t.get("max_rows", 15))
-                        if data and len(data) >= 3 and max(len(r) for r in data) >= 3:
-                            media.append(dict(kind="table", cid=t["cid"],
-                                              title=t["title"],
-                                              html=_render_table(data),
-                                              url=t["url"]))
-                            done.add(t["cid"])
-                            captured = True
-                    except Exception:
-                        pass
+                    for attempt in range(2):
+                        try:
+                            data = page.evaluate(_TABLE_DATA_JS, t.get("max_rows", 15))
+                            n_tables = page.evaluate(
+                                "() => document.querySelectorAll('table').length")
+                            print(f"[debug] {t['cid']} attempt{attempt}: "
+                                  f"tables={n_tables}, rows={len(data) if data else 0}")
+                            if data and len(data) >= 3 and max(len(r) for r in data) >= 3:
+                                media.append(dict(kind="table", cid=t["cid"],
+                                                  title=t["title"],
+                                                  html=_render_table(data),
+                                                  url=t["url"]))
+                                done.add(t["cid"])
+                                captured = True
+                                break
+                        except Exception as e:
+                            print(f"[debug] {t['cid']} attempt{attempt}: {e}")
+                        if attempt == 0:
+                            page.reload(timeout=45000, wait_until="domcontentloaded")
+                            try:
+                                page.wait_for_function(_DATE_READY_JS, timeout=25000)
+                            except Exception:
+                                pass
+                            page.wait_for_timeout(t["wait_ms"])
+                    if not captured:
+                        errors.append(f"{t['title']}: 表データを取得できずスクショに切替")
                 # 通常モード or 表モードの失敗時: スクショ
                 if not captured:
                     path = WORKDIR / f"{t['cid']}.png"
