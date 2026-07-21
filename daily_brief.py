@@ -143,17 +143,20 @@ SHOT_TARGETS = [
     dict(url="https://nikkei225jp.com/data/sinyou.php",
          cid="sinyou", title="信用評価損益率・信用残",
          mode="table", max_rows=15,
+         alt_url="https://stock-marketdata.com/shinyozandaka.html",
          selectors=["largest-table", None], viewport=(1280, 1400), wait_ms=12000),
     dict(url="https://nikkei225jp.com/data/karauri.php",
          cid="karauri", title="空売り比率 90営業日",
          mode="table", max_rows=15,
+         alt_url="https://stock-marketdata.com/karauri.html",
          selectors=["largest-table", None], viewport=(1280, 1400), wait_ms=12000,
-         extract=("short_ratio", "合計")),
+         extract=("short_ratio", ["合計", "空売り比率"])),
     dict(url="https://nikkei225jp.com/data/touraku.php",
          cid="touraku_table", title="騰落レシオ 90営業日",
          mode="table", max_rows=15,
+         alt_url="https://nikkeiyosoku.com/up_down_ratio/",
          selectors=["largest-table", None], viewport=(1280, 1400), wait_ms=12000,
-         extract=("touraku", "25日")),
+         extract=("touraku", ["25"])),
     # 価格帯別 外資系バイアス: 先物手口ページ→オプション手口ページの順で探す
     dict(url="https://nikkei225jp.com/data/futures.php",
          cid="bias_fut", title="価格帯別 外資系バイアス(週次)",
@@ -340,6 +343,48 @@ def _render_table(rows):
     return "".join(html)
 
 
+def fetch_table_requests(url, max_rows=15):
+    """代替サイトからrequestsで最大の表を取得して行データを返す(失敗時None)"""
+    import requests
+    from bs4 import BeautifulSoup
+    r = requests.get(url, headers=UA, timeout=25)
+    r.raise_for_status()
+    soup = BeautifulSoup(r.text, "lxml")
+    best, best_score = None, 0
+    for table in soup.find_all("table"):
+        trs = table.find_all("tr")
+        if len(trs) < 3:
+            continue
+        cols = max(len(tr.find_all(["th", "td"])) for tr in trs)
+        score = len(trs) * cols
+        if score > best_score:
+            best, best_score = table, score
+    if best is None:
+        return None
+    rows = []
+    for tr in best.find_all("tr")[:max_rows]:
+        rows.append([c.get_text(strip=True) for c in tr.find_all(["th", "td"])])
+    return rows if len(rows) >= 3 else None
+
+
+def _value_from_rows(rows, keywords, lo, hi):
+    """行データのヘッダーからキーワード列を特定し、最初のデータ行の値を返す"""
+    for kw in keywords:
+        for h in range(min(3, len(rows) - 1)):
+            idx = next((i for i, c in enumerate(rows[h]) if kw in c), -1)
+            if idx < 0:
+                continue
+            for r in range(h + 1, min(len(rows), h + 4)):
+                if len(rows[r]) > idx:
+                    try:
+                        v = float(rows[r][idx].replace(",", "").replace("%", ""))
+                    except ValueError:
+                        continue
+                    if lo <= v <= hi:
+                        return v
+    return None
+
+
 # 各指標の妥当性レンジ(誤爆防止)
 IND_RANGE = {"nikkei_vi": (10, 90), "touraku": (40, 200), "short_ratio": (15, 70)}
 
@@ -463,6 +508,27 @@ def playwright_capture(errors, indicators=None):
                             except Exception:
                                 pass
                             page.wait_for_timeout(t["wait_ms"])
+                    # 代替サイトからrequestsで表を取得
+                    if not captured and "alt_url" in t:
+                        try:
+                            rows = fetch_table_requests(t["alt_url"],
+                                                        t.get("max_rows", 15))
+                            if rows:
+                                media.append(dict(
+                                    kind="table", cid=t["cid"],
+                                    title=t["title"] + " (代替ソース)",
+                                    html=_render_table(rows),
+                                    url=t["alt_url"]))
+                                done.add(t["cid"])
+                                captured = True
+                                # 数値も代替表から取得
+                                if "extract" in t:
+                                    key, keywords = t["extract"]
+                                    if indicators.get(key) is None:
+                                        indicators[key] = _value_from_rows(
+                                            rows, keywords, *IND_RANGE[key])
+                        except Exception as e:
+                            print(f"[debug] {t['cid']} alt: {e}")
                     if not captured:
                         errors.append(f"{t['title']}: 表データを取得できずスクショに切替")
                 # 通常モード or 表モードの失敗時: スクショ
@@ -479,15 +545,17 @@ def playwright_capture(errors, indicators=None):
 
                 # ページの表から数値も取得(extract設定がある対象のみ)
                 if "extract" in t:
-                    key, keyword = t["extract"]
+                    key, keywords = t["extract"]
                     if indicators.get(key) is None:
-                        try:
-                            v = page.evaluate(_TABLE_VALUE_JS, keyword)
-                            lo, hi = IND_RANGE[key]
-                            if v is not None and lo <= float(v) <= hi:
-                                indicators[key] = float(v)
-                        except Exception:
-                            pass
+                        for kw in keywords:
+                            try:
+                                v = page.evaluate(_TABLE_VALUE_JS, kw)
+                                lo, hi = IND_RANGE[key]
+                                if v is not None and lo <= float(v) <= hi:
+                                    indicators[key] = float(v)
+                                    break
+                            except Exception:
+                                pass
                 page.close()
             except Exception as e:
                 errors.append(f"取得({t['title']}): {type(e).__name__}: {e}")

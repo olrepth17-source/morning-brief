@@ -1,4 +1,6 @@
 yfinance>=0.2.50
 pandas
 requests
+beautifulsoup4
+lxml
 playwright
