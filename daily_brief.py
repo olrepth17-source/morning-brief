@@ -158,6 +158,100 @@ def make_charts(errors):
     return results
 
 
+# ------------------------------------------------------------
+# 日本10年国債利回り: yfinance非対応のため財務省(MOF)公式CSVから取得。
+#   jgbcm_all.csv(全履歴・月次更新) + jgbcm.csv(当月分) をマージして最新25日を得る。
+# ------------------------------------------------------------
+_MOF_JGB_ALL = "https://www.mof.go.jp/jgbs/reference/interest_rate/data/jgbcm_all.csv"
+_MOF_JGB_NOW = "https://www.mof.go.jp/jgbs/reference/interest_rate/jgbcm.csv"
+_ERA_BASE = {"R": 2018, "H": 1988, "S": 1925}  # 令和/平成/昭和 → 西暦オフセット
+
+
+def _wareki_to_date(token):
+    """'R8.7.31' → date(2026, 7, 31)"""
+    import datetime as _dt
+    base = _ERA_BASE.get(token[0])
+    y, m, d = token[1:].split(".")
+    return _dt.date(base + int(y), int(m), int(d))
+
+
+def _parse_mof_jgb(text, out):
+    """MOF CSVをパースし {date: 10年利回り} を out に格納。10年は列インデックス10。"""
+    for line in text.splitlines():
+        parts = line.split(",")
+        if not parts or len(parts) <= 10:
+            continue
+        tok = parts[0].strip()
+        if not tok or tok[0] not in _ERA_BASE or not tok[1:2].isdigit():
+            continue
+        try:
+            out[_wareki_to_date(tok)] = float(parts[10])
+        except (ValueError, IndexError):
+            continue
+
+
+def fetch_jgb_10y(errors):
+    """財務省CSVから日本10年国債利回りの時系列(pandas.Series)を返す。失敗時 None。"""
+    import requests
+    import pandas as pd
+    data = {}
+    for url in (_MOF_JGB_ALL, _MOF_JGB_NOW):
+        try:
+            r = requests.get(url, headers=UA, timeout=30)
+            r.raise_for_status()
+            _parse_mof_jgb(r.content.decode("cp932", errors="ignore"), data)
+        except Exception as e:
+            errors.append(f"日本国債({url.split('/')[-1]}): {type(e).__name__}: {e}")
+    if not data:
+        return None
+    s = pd.Series(data).sort_index()
+    s.index = pd.to_datetime(s.index)
+    return s
+
+
+def make_jgb_chart(errors):
+    """日本10年国債利回りの折れ線チャート(直近25営業日・5/25MA)。返り値: [(cid,題,パス,None)]"""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import matplotlib.dates as mdates
+    import pandas as pd
+
+    if os.environ.get("MOCK") == "1":
+        import numpy as np
+        idx = pd.bdate_range(end=NOW.date(), periods=50)
+        rng = np.random.default_rng(3)
+        s = pd.Series(1.55 + np.cumsum(rng.normal(0, 0.015, 50)), index=idx)
+    else:
+        s = fetch_jgb_10y(errors)
+        if s is None or len(s) < 5:
+            errors.append("日本国債: 有効データが取得できずチャート省略")
+            return []
+    try:
+        mav5 = s.rolling(5).mean()
+        mav25 = s.rolling(25).mean()
+        view = s.iloc[-25:]
+        fig, ax = plt.subplots(figsize=(8, 3.8))
+        ax.plot(view.index, view.values, color="#c62828", lw=1.8, marker="o", ms=3)
+        ax.plot(view.index, mav5.iloc[-25:].values, color="#1976d2", lw=1.0)
+        ax.plot(view.index, mav25.iloc[-25:].values, color="#e65100", lw=1.0)
+        ax.set_title("Japan 10Y JGB Yield  (5MA:blue / 25MA:orange)")
+        ax.grid(True, ls=":", alpha=0.6)
+        ax.xaxis.set_major_formatter(mdates.DateFormatter("%m/%d"))
+        ax.yaxis.set_label_position("right")
+        ax.yaxis.tick_right()
+        ax.set_ylabel("%")
+        fig.autofmt_xdate(rotation=0)
+        fig.tight_layout()
+        path = WORKDIR / "chart_jgb.png"
+        fig.savefig(str(path), dpi=110)
+        plt.close(fig)
+        return [("chart_jgb", "日本10年国債利回り (日足25日)", path, None)]
+    except Exception as e:
+        errors.append(f"チャート生成(日本10年国債): {type(e).__name__}: {e}")
+        return []
+
+
 # ============================================================
 # 3. Playwright: サイトスクショ + 表のDOM再構築 + 内部指標抽出
 # ============================================================
@@ -833,6 +927,19 @@ def main():
         ind = fetch_indicators_requests(errors)
         ind, media = playwright_capture(errors, ind)
         chart_media = make_charts(errors)
+
+    # 日本10年国債利回り(MOF)を 米10年債(chart_tnx)の直後に挿入
+    jgb = make_jgb_chart(errors)
+    if jgb:
+        merged, inserted = [], False
+        for it in chart_media:
+            merged.append(it)
+            if it[0] == "chart_tnx":
+                merged.extend(jgb)
+                inserted = True
+        if not inserted:
+            merged.extend(jgb)
+        chart_media = merged
 
     # ローソク足チャートを画像セクションの先頭に差し込む(世界株ダッシュボードの代替)
     media = [dict(kind="img", cid=c, title=t, path=pth, url=None)
