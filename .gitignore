@@ -1,0 +1,5 @@
+# ビルド生成物(GitHub ActionsがCI上で生成する)
+site/
+_out/
+__pycache__/
+*.pyc

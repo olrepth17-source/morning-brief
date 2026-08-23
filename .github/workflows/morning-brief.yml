@@ -1,10 +1,12 @@
 name: morning-brief
 
 on:
+  push:
+    branches: [main]      # コード更新時に即デプロイ
   schedule:
-    # 22:40 UTC = 翌7:40 JST (月〜金のJST朝 = 日〜木のUTC夜)
-    # GitHub Actionsのcronは数分〜十数分遅延するため早めに設定
-    - cron: "40 22 * * 0-4"
+    # JSTの平日 朝8時・夕方16時 の2回。GitHub Actionsのcronは数分〜十数分遅延する。
+    - cron: "0 23 * * 0-4"   # 23:00 UTC = 翌 08:00 JST (月〜金) ※UTC日〜木
+    - cron: "0 7 * * 1-5"    # 07:00 UTC =    16:00 JST (月〜金) ※UTC月〜金
   workflow_dispatch: {}   # 手動実行用(テストに使う)
 
 permissions:

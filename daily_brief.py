@@ -31,6 +31,9 @@ NOW = datetime.now(JST)
 WORKDIR = Path("./_out")
 WORKDIR.mkdir(exist_ok=True)
 
+# 平日 朝8時・夕方16時 の2回更新。生成時刻で「朝/夕」を出し分ける。
+VIEW_NAME = "ざっくり朝ビュー" if NOW.hour < 12 else "ざっくり夕ビュー"
+
 UA = {"User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                      "AppleWebKit/537.36 (KHTML, like Gecko) "
                      "Chrome/126.0 Safari/537.36")}
@@ -53,10 +56,18 @@ TICKERS = [
     ("NQ=F",   "NASDAQ100先物", 1, ""),
 ]
 
-# 自前ローソク足チャートの生成対象。現在は無効(サイトスクショで代替)。
-# 復活させたい場合は下記形式で追加:
-#   ("NIY=F", "CME日経先物 (日足6ヶ月・25/75MA)", "Nikkei 225 Futures CME (Daily 6M)", "chart_nikkei"),
-CHART_TARGETS = []
+# 自前ローソク足チャート(直近25営業日・5/25MA付き)。yfinanceデータから生成。
+# 世界の株価ダッシュボード(スクショ)がブロックされたため、その代替。
+# 形式: (yfinanceシンボル, 日本語タイトル, 英語タイトル, cid)
+CHART_TARGETS = [
+    ("^N225", "日経平均 (日足25日)",        "Nikkei 225",      "chart_n225"),
+    ("^DJI",  "NYダウ (日足25日)",          "Dow Jones",       "chart_dji"),
+    ("CL=F",  "WTI原油 (日足25日)",         "WTI Crude Oil",   "chart_wti"),
+    ("GC=F",  "金先物 (日足25日)",          "Gold Futures",    "chart_gold"),
+    ("^TNX",  "米10年債利回り (日足25日)",  "US 10Y Yield",    "chart_tnx"),
+    # 政策金利そのものの日足は存在しないため、米短期金利(13週国債利回り)を目安として代用。
+    ("^IRX",  "米短期金利=政策金利の目安 (日足25日)", "US 13W T-Bill Yield", "chart_irx"),
+]
 
 
 def fetch_prices():
@@ -97,8 +108,18 @@ def _normalize_ohlc(df):
     return df
 
 
+def _jp_candle_style():
+    """日本式(上昇=赤 / 下落=青)のローソク足スタイル。"""
+    import mplfinance as mpf
+    mc = mpf.make_marketcolors(up="#c62828", down="#1565c0",
+                               edge="inherit", wick="inherit", volume="in")
+    return mpf.make_mpf_style(base_mpf_style="yahoo", marketcolors=mc,
+                              gridstyle=":", facecolor="white")
+
+
 def make_charts(errors):
-    """CHART_TARGETSのローソク足PNGを生成。返り値: [(cid, タイトル, パス)]"""
+    """CHART_TARGETSのローソク足PNGを生成。返り値: [(cid, タイトル, パス, None)]
+    直近25営業日を表示し、5日/25日移動平均を重ねる(MAは十分な履歴から算出)。"""
     if not CHART_TARGETS:
         return []
     import yfinance as yf
@@ -106,19 +127,30 @@ def make_charts(errors):
     matplotlib.use("Agg")
     import mplfinance as mpf
 
+    style = _jp_candle_style()
     results = []
     for sym, title_jp, title_en, cid in CHART_TARGETS:
         try:
-            df = yf.download(sym, period="6mo", interval="1d",
+            # 25日表示 + 25MAのため、余裕をもって約4ヶ月分を取得
+            df = yf.download(sym, period="4mo", interval="1d",
                              auto_adjust=False, progress=False)
             df = _normalize_ohlc(df)
-            if len(df) < 80:
+            if len(df) < 30:
                 raise ValueError(f"データ不足 ({len(df)}本)")
+            mav5 = df["Close"].rolling(5).mean()
+            mav25 = df["Close"].rolling(25).mean()
+            view = df.iloc[-25:]
+            aps = [
+                mpf.make_addplot(mav5.iloc[-25:], color="#1976d2", width=1.0),
+                mpf.make_addplot(mav25.iloc[-25:], color="#e65100", width=1.0),
+            ]
             path = WORKDIR / f"{cid}.png"
             mpf.plot(
-                df, type="candle", style="yahoo",
-                mav=(25, 75), figsize=(8, 4.2), tight_layout=True,
-                title=title_en, savefig=dict(fname=str(path), dpi=110),
+                view, type="candle", style=style, addplot=aps,
+                figsize=(8, 3.8), tight_layout=True,
+                title=f"{title_en}  (5MA:blue / 25MA:orange)",
+                datetime_format="%m/%d", xrotation=0,
+                savefig=dict(fname=str(path), dpi=110),
             )
             results.append((cid, title_jp, path, None))
         except Exception as e:
@@ -136,10 +168,9 @@ def make_charts(errors):
 #                  "panel:ラベル"=ラベルを含む最小パネル、
 #                  "panel2:A|B"=AとB両方を含む最小コンテナ、None=ビューポート
 #   extract=(指標キー, 表ヘッダーのキーワード): ページの表から数値も取得
+# 「世界の株価ダッシュボード」(sekai-kabuka スクショ)はアクセス制限で取得不可のため撤去。
+# 代わりに主要銘柄のローソク足チャート(CHART_TARGETS)を掲載する。
 SHOT_TARGETS = [
-    dict(url="https://sekai-kabuka.com/pc-index.html",
-         cid="dash_world", title="世界の株価 ダッシュボード",
-         selectors=["panel2:日経平均|台湾", None], viewport=(1000, 1800), wait_ms=10000),
     dict(url="https://nikkei225jp.com/data/sinyou.php",
          cid="sinyou", title="信用評価損益率・信用残",
          mode="table", max_rows=15,
@@ -580,7 +611,7 @@ def playwright_capture(errors, indicators=None):
 
 
 # ============================================================
-# 4. 所感 (ルールベース)
+# 4. 表示ヘルパー(矢印・色)
 # ============================================================
 def arrow(pct):
     if pct is None:
@@ -604,68 +635,6 @@ def color(pct):
     if pct < -0.05:
         return "#1565c0"   # 下落=青
     return "#666"
-
-
-def comment_lines(p, ind):
-    lines = []
-
-    def pct(name):
-        d = p.get(name)
-        return d["pct"] if d else None
-
-    us = [x for x in (pct("NYダウ"), pct("S&P500"), pct("NASDAQ")) if x is not None]
-    if us:
-        avg = sum(us) / len(us)
-        if avg >= 0.8:
-            lines.append("米株は主要3指数そろって強い。リスクオン寄りの流れ。")
-        elif avg >= 0.2:
-            lines.append("米株は小じっかり。")
-        elif avg <= -0.8:
-            lines.append("米株は大きめの下げ。日本株も売り先行を想定。")
-        elif avg <= -0.2:
-            lines.append("米株は軟調。")
-        else:
-            lines.append("米株はまちまち、方向感薄い。")
-
-    sox, ndq = pct("SOX指数"), pct("NASDAQ")
-    if sox is not None and ndq is not None and abs(sox - ndq) >= 1.0:
-        rel = "強い" if sox > ndq else "弱い"
-        lines.append(f"SOXがNASDAQ比で{rel}(乖離{sox - ndq:+.1f}pt)。半導体は指数と別の動きに注意。")
-
-    vix = p.get("VIX")
-    if vix:
-        v = vix["last"]
-        if v >= 25:
-            lines.append(f"VIX {v:.1f}と高水準。ボラ拡大局面、ポジション軽めゾーン。")
-        elif v >= 20:
-            lines.append(f"VIX {v:.1f}、やや警戒水準。")
-        elif v <= 13:
-            lines.append(f"VIX {v:.1f}と低位。楽観の反動には留意。")
-
-    fut = p.get("CME日経先物(円建て)")
-    if fut and fut["pct"] is not None and abs(fut["pct"]) >= 0.5:
-        d = "GU" if fut["pct"] > 0 else "GD"
-        lines.append(f"CME日経先物は前日比{fut['pct']:+.1f}%、{d}スタート想定。")
-
-    t = ind.get("touraku")
-    if t is not None:
-        if t >= 120:
-            lines.append(f"騰落レシオ{t:.0f}は過熱圏。短期の押し警戒。")
-        elif t <= 80:
-            lines.append(f"騰落レシオ{t:.0f}は売られすぎ圏。リバウンド物色の余地。")
-    s = ind.get("short_ratio")
-    if s is not None:
-        if s >= 45:
-            lines.append(f"空売り比率{s:.1f}%と高い。踏み上げ・買い戻し余地。")
-        elif s <= 35:
-            lines.append(f"空売り比率{s:.1f}%と低め。買い戻し余力は乏しい。")
-    vi = ind.get("nikkei_vi")
-    if vi is not None and vi >= 25:
-        lines.append(f"日経VI {vi:.1f}と高止まり。オプションは波乱を織り込み。")
-
-    if not lines:
-        lines.append("特筆すべき偏りなし。個別材料主導の一日か。")
-    return lines
 
 
 # ============================================================
@@ -716,9 +685,6 @@ def build_html(p, ind, media, errors, asof="?"):
         "</table>"
     )
 
-    comments = "".join(f'<li style="margin:4px 0">{c}</li>'
-                       for c in comment_lines(p, ind))
-
     img_html = ""
     for item in media:
         head = _link(item["title"], item.get("url"))
@@ -740,12 +706,12 @@ def build_html(p, ind, media, errors, asof="?"):
 <html><head><meta charset="utf-8">
 <meta name="robots" content="noindex,nofollow">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ざっくり朝ビュー {date_str}</title></head>
+<title>{VIEW_NAME} {date_str}</title></head>
 <body style="font-family:'Hiragino Sans','Yu Gothic',Meiryo,sans-serif;
 color:#222;margin:0;padding:12px;background:#fafafa">
 <div style="max-width:680px;margin:auto;background:#fff;padding:16px 20px;
 border-radius:8px">
-<h2 style="margin:0 0 2px;font-size:18px">ざっくり朝ビュー</h2>
+<h2 style="margin:0 0 2px;font-size:18px">{VIEW_NAME}</h2>
 <div style="color:#888;font-size:12px">{date_str} {NOW.strftime('%H:%M')} JST 生成</div>
 
 {_section(f"米国市場({asof} 終値)", ["NYダウ", "S&P500", "NASDAQ", "SOX指数", "VIX"], p, "https://sekai-kabuka.com/shisuu.html")}
@@ -755,10 +721,6 @@ border-radius:8px">
 <h3 style="margin:18px 0 6px;border-left:4px solid #345;padding-left:8px;
 font-size:15px">市場内部指標</h3>
 {ind_table}
-
-<h3 style="margin:18px 0 6px;border-left:4px solid #a33;padding-left:8px;
-font-size:15px">ざっくり所感</h3>
-<ul style="font-size:13px;padding-left:20px;margin:6px 0">{comments}</ul>
 
 {img_html}
 {err_html}
@@ -819,26 +781,39 @@ def mock_data():
 
 
 def mock_charts():
-    """合成データでローソク足を1枚生成(HTMLレイアウト確認用)"""
+    """合成データで CHART_TARGETS 分のローソク足を生成(HTMLレイアウト確認用)"""
     import numpy as np
     import pandas as pd
     import matplotlib
     matplotlib.use("Agg")
     import mplfinance as mpf
-    rng = np.random.default_rng(7)
-    n = 120
-    close = 40000 + np.cumsum(rng.normal(30, 300, n))
-    o = close + rng.normal(0, 120, n)
-    h = np.maximum(o, close) + abs(rng.normal(0, 150, n))
-    l = np.minimum(o, close) - abs(rng.normal(0, 150, n))
-    idx = pd.bdate_range(end=NOW.date(), periods=n)
-    df = pd.DataFrame({"Open": o, "High": h, "Low": l, "Close": close}, index=idx)
-    path = WORKDIR / "chart_nikkei.png"
-    mpf.plot(df, type="candle", style="yahoo", mav=(25, 75),
-             figsize=(8, 4.2), tight_layout=True,
-             title="Nikkei 225 Futures [MOCK DATA]",
-             savefig=dict(fname=str(path), dpi=110))
-    return [("chart_nikkei", "CME日経先物 (日足6ヶ月・25/75MA) [モック]", path, None)]
+    style = _jp_candle_style()
+    results = []
+    base = {"chart_n225": 40000, "chart_dji": 44000, "chart_wti": 72,
+            "chart_gold": 3300, "chart_tnx": 4.3, "chart_irx": 4.5}
+    for i, (sym, title_jp, title_en, cid) in enumerate(CHART_TARGETS):
+        rng = np.random.default_rng(7 + i)
+        n = 60
+        b = base.get(cid, 100)
+        step = b * 0.006
+        close = b + np.cumsum(rng.normal(0, step, n))
+        o = close + rng.normal(0, step * 0.4, n)
+        h = np.maximum(o, close) + abs(rng.normal(0, step * 0.5, n))
+        l = np.minimum(o, close) - abs(rng.normal(0, step * 0.5, n))
+        idx = pd.bdate_range(end=NOW.date(), periods=n)
+        df = pd.DataFrame({"Open": o, "High": h, "Low": l, "Close": close}, index=idx)
+        mav5 = df["Close"].rolling(5).mean()
+        mav25 = df["Close"].rolling(25).mean()
+        view = df.iloc[-25:]
+        aps = [mpf.make_addplot(mav5.iloc[-25:], color="#1976d2", width=1.0),
+               mpf.make_addplot(mav25.iloc[-25:], color="#e65100", width=1.0)]
+        path = WORKDIR / f"{cid}.png"
+        mpf.plot(view, type="candle", style=style, addplot=aps,
+                 figsize=(8, 3.8), tight_layout=True,
+                 title=f"{title_en} [MOCK]", datetime_format="%m/%d", xrotation=0,
+                 savefig=dict(fname=str(path), dpi=110))
+        results.append((cid, title_jp + " [モック]", path, None))
+    return results
 
 
 # ============================================================
@@ -848,6 +823,7 @@ def main():
 
     if mock:
         p, ind = mock_data()
+        chart_media = mock_charts()
         media, asof = [], NOW.strftime("%m/%d")
     else:
         p, asof = fetch_prices()
@@ -856,6 +832,11 @@ def main():
                 errors.append(f"{name}: yfinance取得失敗")
         ind = fetch_indicators_requests(errors)
         ind, media = playwright_capture(errors, ind)
+        chart_media = make_charts(errors)
+
+    # ローソク足チャートを画像セクションの先頭に差し込む(世界株ダッシュボードの代替)
+    media = [dict(kind="img", cid=c, title=t, path=pth, url=None)
+             for (c, t, pth, _) in chart_media] + media
 
     html = build_html(p, ind, media, errors, asof)
 
