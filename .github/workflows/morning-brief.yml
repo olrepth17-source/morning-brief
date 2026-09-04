@@ -1,31 +1,30 @@
-# .github/workflows/morning-notify.yml
-name: market-line-notify
+name: morning-brief
 
 on:
-  # ▼ Cloudflare Workerの定時起動（Cron Trigger）を使う場合は、この schedule ブロックを
-  #   まるごと削除すること。両方生きていると二重に届く。
-  #   GitHub側のcronは混雑時に数十分〜数時間遅れる（公式に「遅延する／混雑時は破棄されることがある」と明記）。
-  #   毎時00分は最も混むため、ここでは3分前倒しの半端な分に置いて遅延を減らしている。
+  push:
+    branches: [main]      # コード更新時に即デプロイ
   schedule:
-    # UTC表記（JST−9時間）
-    - cron: "57 22 * * 0-4" # 月〜金 07:57 JST（UTCでは前日なので曜日は0-4）
-    - cron: "37 2 * * 1-5"  # 月〜金 11:37 JST
-    - cron: "57 5 * * 1-5"  # 月〜金 14:57 JST
-    - cron: "57 8 * * 1-5"  # 月〜金 17:57 JST
-  workflow_dispatch:
-    inputs:
-      skip_image:
-        description: "画像を撮らずFlexだけ送る（デバッグ用）"
-        type: boolean
-        default: false
+    # JSTの平日 朝8時・夕方16時 の2回。GitHub Actionsのcronは数分〜十数分遅延する。
+    - cron: "0 23 * * 0-4"   # 23:00 UTC = 翌 08:00 JST (月〜金) ※UTC日〜木
+    - cron: "0 7 * * 1-5"    # 07:00 UTC =    16:00 JST (月〜金) ※UTC月〜金
+  workflow_dispatch: {}   # 手動実行用(テストに使う)
 
 permissions:
-  contents: write # スクリーンショットを snapshot ブランチに置くため
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
 
 jobs:
-  notify:
+  build-and-deploy:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
 
@@ -33,66 +32,31 @@ jobs:
         with:
           python-version: "3.12"
 
-      # ブラウザをキャッシュして、LINEからのオンデマンド実行の待ち時間を縮める
-      - name: Cache Playwright browsers
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
-
-      - name: Install dependencies
+      - name: Install deps
         run: |
           pip install -r requirements.txt
-          python -m playwright install --with-deps chromium
+          playwright install --with-deps chromium
 
-      # 撮影に失敗しても通知自体は送るので continue-on-error
-      - name: Capture world chart
-        id: capture
-        if: ${{ inputs.skip_image != true }}
-        continue-on-error: true
-        env:
-          # Settings > Variables で上書きできる
-          CAPTURE_URL: ${{ vars.CAPTURE_URL || 'https://sekai-kabuka.com/pc-index.html' }}
-          CLIP: ${{ vars.CLIP }}
-          FALLBACK_URL: ${{ vars.FALLBACK_URL || 'https://nikkei225jp.com/' }}
-          FALLBACK_CLIP: ${{ vars.FALLBACK_CLIP }}
-          VIEWPORT: ${{ vars.VIEWPORT || '1000x1320' }}
-          SCROLL_Y: ${{ vars.SCROLL_Y || '0' }}
-          WAIT_MS: ${{ vars.WAIT_MS || '9000' }}
-        run: python capture_world.py
+      - name: Generate brief
+        run: python daily_brief.py
 
-      # 撮れた画像はArtifactからダウンロードできる（範囲の微調整用）
-      - name: Upload screenshot artifact
-        if: ${{ hashFiles('world.jpg') != '' }}
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload site
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+      # 失敗調査用: 中間生成物を保存
+      - name: Upload debug artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: world-screenshot
-          path: world.jpg
-          retention-days: 7
-
-      # 画像をLINEから取得できるURLに置く。
-      # snapshot ブランチを毎回作り直すので、履歴に画像が溜まらない。
-      - name: Publish screenshot to snapshot branch
-        id: publish
-        if: ${{ steps.capture.outcome == 'success' && hashFiles('world.jpg') != '' }}
-        run: |
-          git config user.name  "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout --orphan snapshot
-          git rm -rf --cached . > /dev/null
-          git add -f world.jpg
-          git commit -m "snapshot $(date -u +%FT%TZ)"
-          git push -f origin snapshot
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-
-      - name: Send LINE notification
-        env:
-          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
-          LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
-          BRIEF_URL: ${{ vars.BRIEF_URL || 'https://olrepth17-source.github.io/morning-brief/' }}
-          # 画像を publish できたときだけURLを渡す。空ならFlexのみ送られる
-          IMAGE_URL: >-
-            ${{ steps.publish.outputs.sha &&
-            format('https://raw.githubusercontent.com/{0}/{1}/world.jpg',
-            github.repository, steps.publish.outputs.sha) || '' }}
-        run: python notify_line.py
+          name: brief-debug
+          path: _out/
+          retention-days: 5
