@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-ざっくり朝ビュー v2 (チャート画像つきHTMLメール版)
+市況メモ (旧「ざっくり朝ビュー」) — ダークなタイル型の市況ブリーフHTML
 
 - 数値: yfinance
 - チャート: yfinanceデータからmplfinanceでローソク足生成(25/75MA付き)
@@ -31,8 +31,12 @@ NOW = datetime.now(JST)
 WORKDIR = Path("./_out")
 WORKDIR.mkdir(exist_ok=True)
 
-# 平日 朝8時・夕方16時 の2回更新。生成時刻で「朝/夕」を出し分ける。
-VIEW_NAME = "ざっくり朝ビュー" if NOW.hour < 12 else "ざっくり夕ビュー"
+# サイト名(タブ/ポータル表示)と、ページ見出し(日付+曜日+時刻入り)。
+# 平日 朝8時・夕方16時 の2回更新。「朝/夕」の呼び分けは廃止し、時刻(08時/16時)で表す。
+SITE_NAME = "市況メモ"
+_WD = ["月", "火", "水", "木", "金", "土", "日"]
+PAGE_TITLE = (f'{NOW.strftime("%Y/%m/%d")} ({_WD[NOW.weekday()]}) '
+             f'{NOW.strftime("%H")}時の市況メモ')
 
 UA = {"User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                      "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -47,7 +51,7 @@ TICKERS = [
     ("^IXIC",  "NASDAQ",        1, ""),
     ("^SOX",   "SOX指数",       1, ""),
     ("^VIX",   "VIX",           2, ""),
-    ("^TNX",   "米10年債利回り", 3, "%"),
+    # 金利は rates(fetch_us_rates / MOF) 側で 5日/25日平均つきで扱うため TICKERS から分離。
     ("JPY=X",  "ドル円",         2, ""),
     ("CL=F",   "WTI原油",       2, "$"),
     ("GC=F",   "金先物",         1, "$"),
@@ -55,6 +59,14 @@ TICKERS = [
     ("ES=F",   "S&P500先物",    1, ""),
     ("NQ=F",   "NASDAQ100先物", 1, ""),
 ]
+
+# 政策金利: 無料の日次取得先が無いため定数で保持。決定会合で変わったら手で更新する。
+# ページ上の「修正」ボタンでブラウザ内に上書き保存(localStorage)も可能(更新日は自動記録)。
+# ここの値/日付は初期値(=そのブラウザで未修正のときに表示される既定値)。
+POLICY_RATES = {
+    "us_policy": dict(label="米 政策金利", val="4.50", asof="2025/12/19"),
+    "jp_policy": dict(label="日 政策金利", val="0.50", asof="2025/12/19"),
+}
 
 # 自前ローソク足チャート(直近25営業日・5/25MA付き)。yfinanceデータから生成。
 # 世界の株価ダッシュボード(スクショ)がブロックされたため、その代替。
@@ -109,12 +121,18 @@ def _normalize_ohlc(df):
 
 
 def _jp_candle_style():
-    """日本式(上昇=赤 / 下落=青)のローソク足スタイル。"""
+    """日本式(上昇=赤 / 下落=青)・ダーク背景のローソク足スタイル。"""
     import mplfinance as mpf
-    mc = mpf.make_marketcolors(up="#c62828", down="#1565c0",
+    mc = mpf.make_marketcolors(up="#e05555", down="#4f8bff",
                                edge="inherit", wick="inherit", volume="in")
-    return mpf.make_mpf_style(base_mpf_style="yahoo", marketcolors=mc,
-                              gridstyle=":", facecolor="white")
+    return mpf.make_mpf_style(
+        base_mpf_style="nightclouds", marketcolors=mc,
+        gridstyle=":", facecolor="#171b22", figcolor="#171b22",
+        edgecolor="#2a2f3a", gridcolor="#2a2f3a",
+        rc={"axes.labelcolor": "#cdd3db", "xtick.color": "#9aa4b2",
+            "ytick.color": "#9aa4b2", "axes.edgecolor": "#2a2f3a",
+            "text.color": "#e9edf2", "axes.titlecolor": "#e9edf2",
+            "figure.facecolor": "#171b22", "savefig.facecolor": "#171b22"})
 
 
 def make_charts(errors):
@@ -141,8 +159,8 @@ def make_charts(errors):
             mav25 = df["Close"].rolling(25).mean()
             view = df.iloc[-25:]
             aps = [
-                mpf.make_addplot(mav5.iloc[-25:], color="#1976d2", width=1.0),
-                mpf.make_addplot(mav25.iloc[-25:], color="#e65100", width=1.0),
+                mpf.make_addplot(mav5.iloc[-25:], color="#5b9bff", width=1.0),
+                mpf.make_addplot(mav25.iloc[-25:], color="#ffa552", width=1.0),
             ]
             path = WORKDIR / f"{cid}.png"
             mpf.plot(
@@ -175,8 +193,8 @@ def _wareki_to_date(token):
     return _dt.date(base + int(y), int(m), int(d))
 
 
-def _parse_mof_jgb(text, out):
-    """MOF CSVをパースし {date: 10年利回り} を out に格納。10年は列インデックス10。"""
+def _parse_mof_jgb_multi(text, out1, out10):
+    """MOF CSVをパースし {date:利回り} を out1(1年=列1)/out10(10年=列10) に格納。"""
     for line in text.splitlines():
         parts = line.split(",")
         if not parts or len(parts) <= 10:
@@ -185,32 +203,42 @@ def _parse_mof_jgb(text, out):
         if not tok or tok[0] not in _ERA_BASE or not tok[1:2].isdigit():
             continue
         try:
-            out[_wareki_to_date(tok)] = float(parts[10])
+            d = _wareki_to_date(tok)
         except (ValueError, IndexError):
             continue
+        for idx, out in ((1, out1), (10, out10)):
+            try:
+                out[d] = float(parts[idx])
+            except (ValueError, IndexError):
+                continue
 
 
-def fetch_jgb_10y(errors):
-    """財務省CSVから日本10年国債利回りの時系列(pandas.Series)を返す。失敗時 None。"""
+def fetch_jgb_multi(errors):
+    """財務省CSVから日本国債利回りの時系列を返す。
+    返り値: {"jp1": Series or None, "jp10": Series or None}"""
     import requests
     import pandas as pd
-    data = {}
+    d1, d10 = {}, {}
     for url in (_MOF_JGB_ALL, _MOF_JGB_NOW):
         try:
             r = requests.get(url, headers=UA, timeout=30)
             r.raise_for_status()
-            _parse_mof_jgb(r.content.decode("cp932", errors="ignore"), data)
+            _parse_mof_jgb_multi(r.content.decode("cp932", errors="ignore"), d1, d10)
         except Exception as e:
             errors.append(f"日本国債({url.split('/')[-1]}): {type(e).__name__}: {e}")
-    if not data:
-        return None
-    s = pd.Series(data).sort_index()
-    s.index = pd.to_datetime(s.index)
-    return s
+
+    def _series(d):
+        if not d:
+            return None
+        s = pd.Series(d).sort_index()
+        s.index = pd.to_datetime(s.index)
+        return s
+    return {"jp1": _series(d1), "jp10": _series(d10)}
 
 
-def make_jgb_chart(errors):
-    """日本10年国債利回りの折れ線チャート(直近25営業日・5/25MA)。返り値: [(cid,題,パス,None)]"""
+def make_jgb_chart(errors, series=None):
+    """日本10年国債利回りの折れ線チャート(直近25営業日・5/25MA・ダーク)。
+    series を渡せば再取得せずそれを使う。返り値: [(cid,題,パス,None)]"""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -221,9 +249,9 @@ def make_jgb_chart(errors):
         import numpy as np
         idx = pd.bdate_range(end=NOW.date(), periods=50)
         rng = np.random.default_rng(3)
-        s = pd.Series(1.55 + np.cumsum(rng.normal(0, 0.015, 50)), index=idx)
+        s = pd.Series(2.70 + np.cumsum(rng.normal(0, 0.015, 50)), index=idx)
     else:
-        s = fetch_jgb_10y(errors)
+        s = series if series is not None else fetch_jgb_multi(errors).get("jp10")
         if s is None or len(s) < 5:
             errors.append("日本国債: 有効データが取得できずチャート省略")
             return []
@@ -231,25 +259,83 @@ def make_jgb_chart(errors):
         mav5 = s.rolling(5).mean()
         mav25 = s.rolling(25).mean()
         view = s.iloc[-25:]
-        fig, ax = plt.subplots(figsize=(8, 3.8))
-        ax.plot(view.index, view.values, color="#c62828", lw=1.8, marker="o", ms=3)
-        ax.plot(view.index, mav5.iloc[-25:].values, color="#1976d2", lw=1.0)
-        ax.plot(view.index, mav25.iloc[-25:].values, color="#e65100", lw=1.0)
-        ax.set_title("Japan 10Y JGB Yield  (5MA:blue / 25MA:orange)")
-        ax.grid(True, ls=":", alpha=0.6)
+        fig, ax = plt.subplots(figsize=(8, 3.8), facecolor="#171b22")
+        ax.set_facecolor("#171b22")
+        ax.plot(view.index, view.values, color="#e05555", lw=1.8, marker="o", ms=3)
+        ax.plot(view.index, mav5.iloc[-25:].values, color="#5b9bff", lw=1.0)
+        ax.plot(view.index, mav25.iloc[-25:].values, color="#ffa552", lw=1.0)
+        ax.set_title("Japan 10Y JGB Yield  (5MA:blue / 25MA:orange)",
+                     color="#e9edf2")
+        ax.grid(True, ls=":", alpha=0.5, color="#2a2f3a")
         ax.xaxis.set_major_formatter(mdates.DateFormatter("%m/%d"))
         ax.yaxis.set_label_position("right")
         ax.yaxis.tick_right()
-        ax.set_ylabel("%")
+        ax.set_ylabel("%", color="#cdd3db")
+        ax.tick_params(colors="#9aa4b2")
+        for sp in ax.spines.values():
+            sp.set_color("#2a2f3a")
         fig.autofmt_xdate(rotation=0)
         fig.tight_layout()
         path = WORKDIR / "chart_jgb.png"
-        fig.savefig(str(path), dpi=110)
+        fig.savefig(str(path), dpi=110, facecolor="#171b22")
         plt.close(fig)
         return [("chart_jgb", "日本10年国債利回り (日足25日)", path, None)]
     except Exception as e:
         errors.append(f"チャート生成(日本10年国債): {type(e).__name__}: {e}")
         return []
+
+
+# ------------------------------------------------------------
+# 金利(5日/25日平均つき): 米=yfinance / 日=MOF。build_rates でまとめる。
+# ------------------------------------------------------------
+def _series_stats(s, digits=3):
+    """pandas.Series から {last,chg,pct,ma5,ma25,digits,unit} を作る。失敗時 None。"""
+    s = s.dropna()
+    if len(s) < 2:
+        return None
+    last, prev = float(s.iloc[-1]), float(s.iloc[-2])
+    chg = last - prev
+    ma5 = float(s.tail(5).mean()) if len(s) >= 5 else None
+    ma25 = float(s.tail(25).mean()) if len(s) >= 25 else None
+    return dict(last=last, chg=chg, pct=(chg / prev * 100 if prev else 0.0),
+                ma5=ma5, ma25=ma25, digits=digits, unit="%")
+
+
+def fetch_us_rates(errors):
+    """米10年(^TNX)・米2年(2YY=F)の利回りを5日/25日平均つきで取得。"""
+    import yfinance as yf
+    out = {"us10": None, "us2": None}
+    try:
+        df = yf.download(["^TNX", "2YY=F"], period="3mo", interval="1d",
+                         group_by="ticker", auto_adjust=False,
+                         progress=False, threads=True)
+        for key, sym in (("us10", "^TNX"), ("us2", "2YY=F")):
+            try:
+                st = _series_stats(df[sym]["Close"], 3)
+                if st is None:
+                    errors.append(f"米金利({sym}): データ不足")
+                out[key] = st
+            except Exception as e:
+                errors.append(f"米金利({sym}): {type(e).__name__}: {e}")
+    except Exception as e:
+        errors.append(f"米金利取得: {type(e).__name__}: {e}")
+    return out
+
+
+def build_rates(errors, jgb):
+    """金利セクション用: {us10,us2,jp10,jp1} 各 _series_stats(or None)。
+    jgb は fetch_jgb_multi の戻り(MOCK時は None で可)。"""
+    us = fetch_us_rates(errors)
+    rates = {"us10": us.get("us10"), "us2": us.get("us2"),
+             "jp10": None, "jp1": None}
+    for key in ("jp10", "jp1"):
+        s = (jgb or {}).get(key)
+        if s is not None:
+            try:
+                rates[key] = _series_stats(s, 3)
+            except Exception as e:
+                errors.append(f"日本金利({key}): {type(e).__name__}: {e}")
+    return rates
 
 
 # ============================================================
@@ -291,9 +377,7 @@ SHOT_TARGETS = [
          cid="bias_opt", title="価格帯別 外資系バイアス(週次)",
          selectors=["panel:価格帯別"], viewport=(1280, 1600), wait_ms=12000,
          fallback_viewport=False, skip_if=["bias_fut"]),
-    dict(url="https://finviz.com/map.ashx?t=sec",
-         cid="finviz_map", title="S&P500 ヒートマップ",
-         selectors=["#map", ".map", "canvas", None], viewport=(1280, 900), wait_ms=6000),
+    # finviz S&P500ヒートマップは廃止(レイアウト刷新で削除)。
 ]
 
 # 表に日付らしき文字列(例 2026/07/15, 2026-07-15)が現れるまで待つ
@@ -443,28 +527,94 @@ def _extract_indicator(text, labels, lo=None, hi=None):
     return None
 
 
+def _short_date(cell):
+    """先頭列の日付 'YYYY-MM-DD'/'YYYY/MM/DD' を 'MM/DD' に短縮(年はヘッダに表示)。
+    10列表でも全列を横スクロール無しで収めるため。日付以外はそのまま返す。"""
+    m = re.match(r"\s*(\d{4})[-/](\d{1,2})[-/](\d{1,2})", cell or "")
+    if m:
+        return f"{int(m.group(2)):02d}/{int(m.group(3)):02d}"
+    return cell
+
+
+def _num(cell):
+    """表セル文字列から数値を取り出す(カンマ/%/+を除去)。不可なら None。"""
+    try:
+        return float(cell.replace(",", "").replace("%", "").replace("+", ""))
+    except (ValueError, AttributeError):
+        return None
+
+
+def _heat_fixed(v, center=100.0, half=60.0, maxa=0.55):
+    """騰落レシオ用: 100中心の発散ヒートマップ(高い=赤/低い=青)。ダーク背景向け。"""
+    d = v - center
+    a = min(abs(d) / half, 1.0) * maxa
+    if a < 0.02:
+        return ""
+    r, g, b = (229, 80, 80) if d >= 0 else (80, 130, 235)
+    return f"background:rgba({r},{g},{b},{a:.2f})"
+
+
+def _heat_rel(v, lo, hi, maxa=0.5):
+    """列内の相対ヒートマップ(大きい=赤/小さい=青)。ダーク背景向け。"""
+    if hi <= lo:
+        return ""
+    d = (v - lo) / (hi - lo) - 0.5
+    a = abs(d) * 2 * maxa
+    if a < 0.04:
+        return ""
+    r, g, b = (229, 80, 80) if d >= 0 else (80, 130, 235)
+    return f"background:rgba({r},{g},{b},{a:.2f})"
+
+
 def _render_table(rows):
-    """DOMから取得した表データを自前のHTML表として描画(サイト風の配色)"""
-    html = ['<div style="overflow-x:auto"><table style="border-collapse:collapse;'
-            'font-size:12px;white-space:nowrap">']
-    for i, row in enumerate(rows):
-        is_header = i == 0 or (row and not re.search(r"\d", "".join(row)))
+    """DOM取得の表データを、全列そのまま・横スクロール無し(CSSの table.data)で描画。
+    数字の大小が効く列はマス目の濃淡(ヒートマップ)を付ける:
+      - ヘッダに「騰落レシオ」を含む列 → 100中心(高=赤/低=青)
+      - 「空売り」かつ「合計」を含む列、「評価損益」を含む列 → 列内相対(大=赤/小=青)
+    符号つきセルは 日本式(+ =赤 / - =青)で着色。"""
+    if not rows:
+        return ""
+    header = rows[0]
+    modes = {}   # 列index -> "touraku" | "rel"
+    for i, h in enumerate(header):
+        t = (h or "").replace("\n", "")
+        if "騰落レシオ" in t:
+            modes[i] = "touraku"
+        elif ("空売り" in t and "合計" in t) or "評価損益" in t:
+            modes[i] = "rel"
+    # 相対ヒートマップ列の min/max をデータ行から収集
+    relrange = {}
+    for i, m in modes.items():
+        if m != "rel":
+            continue
+        vals = [_num(r[i]) for r in rows[1:] if i < len(r)]
+        vals = [x for x in vals if x is not None]
+        if vals:
+            relrange[i] = (min(vals), max(vals))
+
+    html = ['<table class="data">']
+    for ri, row in enumerate(rows):
+        is_header = ri == 0 or (row and not re.search(r"\d", "".join(row)))
         html.append("<tr>")
-        for cell in row:
+        for ci, cell in enumerate(row):
             if is_header:
-                html.append(f'<th style="background:#4a4a52;color:#fff;padding:4px 8px;'
-                            f'font-weight:normal;border:1px solid #666">{cell}</th>')
-            else:
-                color = ""
-                if cell.startswith("+"):
-                    color = "color:#1a7f37;"
-                elif cell.startswith("-"):
-                    color = "color:#c62828;"
-                align = "right" if re.search(r"\d", cell) else "left"
-                html.append(f'<td style="padding:3px 8px;border:1px solid #ddd;'
-                            f'text-align:{align};{color}">{cell}</td>')
+                html.append(f"<th>{cell}</th>")
+                continue
+            style = cls = ""
+            v = _num(cell)
+            if ci in modes and v is not None:
+                style = (_heat_fixed(v) if modes[ci] == "touraku"
+                         else _heat_rel(v, *relrange[ci]) if ci in relrange else "")
+            elif cell.startswith("+"):
+                cls = "up"
+            elif cell.startswith("-") and v is not None:
+                cls = "down"
+            sattr = f' style="{style}"' if style else ""
+            cattr = f' class="{cls}"' if cls else ""
+            text = _short_date(cell) if ci == 0 else cell
+            html.append(f"<td{cattr}{sattr}>{text}</td>")
         html.append("</tr>")
-    html.append("</table></div>")
+    html.append("</table>")
     return "".join(html)
 
 
@@ -705,122 +855,227 @@ def playwright_capture(errors, indicators=None):
 
 
 # ============================================================
-# 4. 表示ヘルパー(矢印・色)
+# 4. 表示ヘルパー / HTML本文(ダーク・タイル)
 # ============================================================
-def arrow(pct):
-    if pct is None:
-        return "・"
-    if pct >= 1.0:
-        return "⬆⬆"
-    if pct >= 0.15:
-        return "⬆"
-    if pct <= -1.0:
-        return "⬇⬇"
-    if pct <= -0.15:
-        return "⬇"
-    return "→"
-
-
-def color(pct):
-    if pct is None:
-        return "#666"
-    if pct > 0.05:
-        return "#c62828"   # 日本式: 上昇=赤
-    if pct < -0.05:
-        return "#1565c0"   # 下落=青
-    return "#666"
-
-
-# ============================================================
-# 5. HTML本文
-# ============================================================
-def _row_html(name, d):
-    if d is None:
-        return (f'<tr><td style="padding:3px 8px">{name}</td>'
-                f'<td colspan="2" style="padding:3px 8px;color:#999">取得失敗</td></tr>')
-    v = f"{d['last']:,.{d['digits']}f}{d['unit']}"
-    c = color(d["pct"])
-    return (f'<tr><td style="padding:3px 8px">{name}</td>'
-            f'<td style="padding:3px 8px;text-align:right;font-weight:bold">{v}</td>'
-            f'<td style="padding:3px 8px;text-align:right;color:{c}">'
-            f"{arrow(d['pct'])} {d['chg']:+,.{d['digits']}f} ({d['pct']:+.2f}%)</td></tr>")
-
-
 def _link(title, url):
     if not url:
         return title
     return (f'<a href="{url}" target="_blank" rel="noopener" '
-            f'style="color:inherit;text-decoration:none">{title} ↗</a>')
+            f'style="color:inherit;text-decoration:none">{title}</a>')
 
 
-def _section(title, names, p, url=None):
-    rows = "".join(_row_html(n, p.get(n)) for n in names)
-    return (f'<h3 style="margin:18px 0 6px;border-left:4px solid #345;'
-            f'padding-left:8px;font-size:15px">{_link(title, url)}</h3>'
-            f'<table style="border-collapse:collapse;font-size:13px;width:100%;'
-            f'max-width:560px">{rows}</table>')
+def _tile(label, d):
+    """価格/金利タイル。d: {last,chg,pct,digits,unit,(ma5,ma25)} or None。"""
+    if d is None:
+        return (f'<div class="tile"><div class="lab">{label}</div>'
+                f'<div class="val" style="color:var(--sub);font-size:.9rem">取得失敗'
+                f'</div></div>')
+    digits = d.get("digits", 2)
+    unit = d.get("unit", "")
+    pct = d.get("pct", 0.0) or 0.0
+    if pct > 0.05:
+        cls, ar = "up", "▲"
+    elif pct < -0.05:
+        cls, ar = "down", "▼"
+    else:
+        cls, ar = "flat", "→"
+    if unit == "$":
+        v = f"${d['last']:,.{digits}f}"
+    else:
+        v = f"{d['last']:,.{digits}f}{unit}"
+    chg = f"{ar} {d['chg']:+,.{digits}f} ({pct:+.2f}%)"
+    ma = ""
+    if d.get("ma5") is not None and d.get("ma25") is not None:
+        ma = (f'<div class="ma">5日 {d["ma5"]:,.{digits}f} ・ '
+              f'25日 {d["ma25"]:,.{digits}f}</div>')
+    return (f'<div class="tile"><div class="lab">{label}</div>'
+            f'<div class="val">{v}</div>'
+            f'<div class="chg {cls}">{chg}</div>{ma}</div>')
 
 
-def build_html(p, ind, media, errors, asof="?"):
-    date_str = NOW.strftime("%Y/%m/%d (%a)")
+def _vi_tile(ind):
+    v = ind.get("nikkei_vi")
+    vs = f"{v:.2f}" if v is not None else "—"
+    return (f'<div class="tile"><div class="lab">日経VI</div>'
+            f'<div class="val">{vs}</div><div class="ma">変動率指数</div></div>')
 
-    def fmt(v, spec, na="N/A"):
-        return format(v, spec) if v is not None else na
 
-    ind_table = (
-        '<table style="border-collapse:collapse;font-size:13px">'
-        f'<tr><td style="padding:3px 8px">{_link("日経VI", "https://stock-marketdata.com/vi.html")}</td>'
-        f'<td style="padding:3px 8px;font-weight:bold">{fmt(ind["nikkei_vi"], ".2f")}</td></tr>'
-        f'<tr><td style="padding:3px 8px">{_link("騰落レシオ(25日)", "https://nikkei225jp.com/data/touraku.php")}</td>'
-        f'<td style="padding:3px 8px;font-weight:bold">{fmt(ind["touraku"], ".1f")}</td></tr>'
-        f'<tr><td style="padding:3px 8px">{_link("空売り比率(前営業日)", "https://nikkei225jp.com/data/karauri.php")}</td>'
-        f'<td style="padding:3px 8px;font-weight:bold">'
-        f'{fmt(ind["short_ratio"], ".1f")}{"%" if ind["short_ratio"] is not None else ""}</td></tr>'
-        "</table>"
-    )
+def _policy_tile(key, cfg):
+    """政策金利(定数)タイル。ページ上の「修正」でlocalStorage上書き可。"""
+    return (f'<div class="tile ratetile" data-key="{key}">'
+            f'<button class="editbtn" type="button" onclick="editRate(this)">修正</button>'
+            f'<div class="lab">{cfg["label"]}</div>'
+            f'<div class="val"><span class="rv">{cfg["val"]}</span>%</div>'
+            f'<div class="chg flat upd">更新 {cfg["asof"]}</div></div>')
 
-    img_html = ""
-    for item in media:
-        head = _link(item["title"], item.get("url"))
-        img_html += f'<h3 style="margin:18px 0 6px;font-size:14px;color:#345">{head}</h3>'
-        if item["kind"] == "img":
-            img_html += (f'<img src="cid:{item["cid"]}" style="width:100%;max-width:760px;'
-                         f'border:1px solid #ddd" alt="{item["title"]}">')
-        else:  # table
-            img_html += item["html"]
+
+def _tiles(inner):
+    return f'<div class="tiles">{inner}</div>'
+
+
+_CSS = """
+:root{--bg:#0e1116;--panel:#171b22;--panel2:#1e232b;--fg:#e9edf2;--sub:#9aa4b2;
+--line:#272d37;--accent:#5b8cff;--up:#ff6b6b;--down:#5b9bff;--flat:#8a93a2}
+*{box-sizing:border-box}html,body{margin:0}
+body{background:var(--bg);color:var(--fg);
+font-family:-apple-system,'Hiragino Sans','Yu Gothic',Meiryo,'Noto Sans JP',sans-serif;
+-webkit-font-smoothing:antialiased;line-height:1.5;padding:14px 12px 40px}
+.wrap{max-width:620px;margin:0 auto}
+header{margin:2px 2px 16px}
+h1{font-size:1.32rem;font-weight:700;margin:0 0 3px;letter-spacing:.01em}
+.asof{font-size:.76rem;color:var(--sub)}
+section{margin:0 0 16px}
+h2{font-size:.82rem;font-weight:600;color:var(--sub);letter-spacing:.06em;
+margin:0 0 8px;padding-left:9px;border-left:3px solid var(--accent)}
+h2 a{color:inherit;text-decoration:none}
+.tiles{display:grid;grid-template-columns:repeat(2,1fr);gap:7px}
+.tile{background:var(--panel);border:1px solid var(--line);border-radius:11px;
+padding:9px 11px;position:relative}
+.tile .lab{font-size:.74rem;color:var(--sub);margin-bottom:1px;white-space:nowrap;
+overflow:hidden;text-overflow:ellipsis}
+.tile .val{font-size:1.18rem;font-weight:700;line-height:1.15;font-variant-numeric:tabular-nums}
+.tile .chg{font-size:.78rem;font-weight:600;font-variant-numeric:tabular-nums}
+.tile .ma{font-size:.68rem;color:var(--sub);margin-top:3px;font-variant-numeric:tabular-nums}
+.up{color:var(--up)}.down{color:var(--down)}.flat{color:var(--flat)}
+.editbtn{position:absolute;top:7px;right:8px;font-size:.64rem;color:var(--sub);
+background:var(--panel2);border:1px solid var(--line);border-radius:6px;padding:2px 7px;cursor:pointer}
+.editbtn:hover{color:var(--fg);border-color:var(--accent)}
+.upd{font-size:.72rem}
+.editrow{display:flex;gap:5px;align-items:center;margin:2px 0}
+.editrow input{width:5.2em;font-size:1rem;padding:2px 5px;border-radius:6px;
+border:1px solid var(--accent);background:var(--panel2);color:var(--fg);font-variant-numeric:tabular-nums}
+.editrow button{font-size:.85rem;padding:2px 9px;border-radius:6px;border:1px solid var(--line);
+background:var(--panel2);color:var(--fg);cursor:pointer}
+.charts{display:grid;gap:11px}
+figure{margin:0;background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+figcaption{font-size:.82rem;font-weight:600;padding:9px 12px 4px}
+figure img{width:100%;display:block}
+.tablewrap{background:var(--panel);border:1px solid var(--line);border-radius:12px;
+padding:10px 10px;margin:0 0 11px;overflow-x:auto}
+.tablewrap h3{font-size:.86rem;margin:0 0 7px;font-weight:600}
+.tablewrap h3 a{color:inherit;text-decoration:none}
+.tbimg{width:100%;display:block;border-radius:8px}
+table.data{border-collapse:collapse;width:100%;
+font-size:clamp(8px,2.35vw,11px);font-variant-numeric:tabular-nums}
+table.data th,table.data td{border-bottom:1px solid var(--line);padding:4px 1px;
+text-align:right;line-height:1.18}
+table.data td{white-space:nowrap}
+table.data th{color:var(--sub);font-weight:600;white-space:pre-line;vertical-align:bottom;font-size:.92em}
+table.data th:first-child,table.data td:first-child{text-align:left}
+table.data tbody tr:nth-child(even){background:rgba(255,255,255,.02)}
+details.err{margin-top:8px;font-size:.7rem;color:var(--sub)}
+footer{font-size:.7rem;color:var(--sub);margin-top:22px;text-align:center}
+"""
+
+_POLICY_SCRIPT = """
+<script>
+(function(){
+  function today(){
+    var d=new Date(),m=('0'+(d.getMonth()+1)).slice(-2),day=('0'+d.getDate()).slice(-2);
+    return d.getFullYear()+'/'+m+'/'+day;
+  }
+  document.querySelectorAll('.ratetile').forEach(function(t){
+    var saved=null;
+    try{ saved=JSON.parse(localStorage.getItem('policyrate_'+t.dataset.key)); }catch(e){}
+    if(saved && saved.val){
+      t.querySelector('.rv').textContent=saved.val;
+      t.querySelector('.upd').textContent='更新 '+saved.date;
+    }
+  });
+  window.editRate=function(btn){
+    var t=btn.closest('.ratetile');
+    if(t.querySelector('.editrow')) return;
+    var valdiv=t.querySelector('.val'),rv=t.querySelector('.rv'),upd=t.querySelector('.upd');
+    var wrap=document.createElement('div'); wrap.className='editrow';
+    wrap.innerHTML='<input type="text" inputmode="decimal" value="'+rv.textContent+'"><button type="button">\\u2713</button><button type="button">\\u2715</button>';
+    valdiv.style.display='none';
+    valdiv.parentNode.insertBefore(wrap,valdiv.nextSibling);
+    var inp=wrap.querySelector('input'),bs=wrap.querySelectorAll('button');
+    inp.focus(); inp.select();
+    function close(){ wrap.remove(); valdiv.style.display=''; }
+    function save(){
+      var v=inp.value.trim(); if(v===''){ close(); return; }
+      rv.textContent=v;
+      var d=today(); upd.textContent='更新 '+d;
+      try{ localStorage.setItem('policyrate_'+t.dataset.key, JSON.stringify({val:v,date:d})); }catch(e){}
+      close();
+    }
+    bs[0].onclick=save; bs[1].onclick=close;
+    inp.addEventListener('keydown',function(e){ if(e.key==='Enter')save(); if(e.key==='Escape')close(); });
+  };
+})();
+</script>
+"""
+
+
+def build_html(p, ind, rates, media, errors, asof="?"):
+    charts = [m for m in media
+              if m["kind"] == "img" and m["cid"].startswith("chart_")]
+    tables = [m for m in media
+              if m["kind"] == "table"
+              or (m["kind"] == "img" and m["cid"].startswith("bias"))]
+
+    us_mkt = _tiles("".join(_tile(n, p.get(n))
+                    for n in ["NYダウ", "S&P500", "NASDAQ", "SOX指数", "VIX"]))
+    rate_sec = _tiles(
+        _policy_tile("us_policy", POLICY_RATES["us_policy"])
+        + _policy_tile("jp_policy", POLICY_RATES["jp_policy"])
+        + _tile("米 2年国債", rates.get("us2"))
+        + _tile("日 1年国債", rates.get("jp1"))
+        + _tile("米 10年国債", rates.get("us10"))
+        + _tile("日 10年国債", rates.get("jp10")))
+    fx = _tiles("".join(_tile(n, p.get(n))
+                for n in ["ドル円", "WTI原油", "金先物"]))
+    jp = _tiles("".join(_tile(n, p.get(n))
+                for n in ["CME日経先物(円建て)", "S&P500先物", "NASDAQ100先物"])
+                + _vi_tile(ind))
+
+    tbl_html = ""
+    for m in tables:
+        head = _link(m["title"], m.get("url"))
+        if m["kind"] == "table":
+            tbl_html += f'<div class="tablewrap"><h3>{head}</h3>{m["html"]}</div>'
+        else:
+            tbl_html += (f'<div class="tablewrap"><h3>{head}</h3>'
+                         f'<img class="tbimg" src="cid:{m["cid"]}" '
+                         f'alt="{m["title"]}"></div>')
+
+    ch_html = ""
+    for m in charts:
+        head = _link(m["title"], m.get("url"))
+        ch_html += (f'<figure><figcaption>{head}</figcaption>'
+                    f'<img src="cid:{m["cid"]}" alt="{m["title"]}"></figure>')
 
     err_html = ""
     if errors:
         items = "".join(f"<li>{e}</li>" for e in errors)
-        err_html = (f'<details style="margin-top:16px;font-size:11px;color:#999">'
-                    f"<summary>取得エラー詳細 ({len(errors)}件)</summary>"
-                    f"<ul>{items}</ul></details>")
+        err_html = (f'<details class="err"><summary>取得エラー詳細 ({len(errors)}件)'
+                    f"</summary><ul>{items}</ul></details>")
 
-    return f"""<!DOCTYPE html>
-<html><head><meta charset="utf-8">
-<meta name="robots" content="noindex,nofollow">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{VIEW_NAME} {date_str}</title></head>
-<body style="font-family:'Hiragino Sans','Yu Gothic',Meiryo,sans-serif;
-color:#222;margin:0;padding:12px;background:#fafafa">
-<div style="max-width:680px;margin:auto;background:#fff;padding:16px 20px;
-border-radius:8px">
-<h2 style="margin:0 0 2px;font-size:18px">{VIEW_NAME}</h2>
-<div style="color:#888;font-size:12px">{date_str} {NOW.strftime('%H:%M')} JST 生成</div>
+    gen = NOW.strftime("%Y/%m/%d %H:%M")
+    us_label = f"米国市場（{asof} 終値）"
+    body = (
+        f'<header><h1>{PAGE_TITLE}</h1>'
+        f'<div class="asof">生成 {gen} JST ・ 米国終値 {asof}</div></header>'
+        f'<section><h2>{_link(us_label, "https://sekai-kabuka.com/shisuu.html")}</h2>'
+        f'{us_mkt}</section>'
+        f'<section><h2>{_link("金利（左=米国／右=日本）", "https://nikkei225jp.com/fx/")}</h2>'
+        f'{rate_sec}</section>'
+        f'<section><h2>{_link("為替・商品", "https://nikkei225jp.com/fx/")}</h2>{fx}</section>'
+        f'<section><h2>{_link("日本株 手掛かり", "https://nikkei225jp.com/cme/")}</h2>{jp}</section>'
+        f'<section><h2>信用・需給</h2>{tbl_html}</section>'
+        f'<section><h2>チャート（日足25日・5/25MA）</h2><div class="charts">{ch_html}</div></section>'
+        f'{err_html}'
+        f'<footer>yfinance / nikkei225jp.com / 財務省 ・ 私的利用</footer>'
+    )
 
-{_section(f"米国市場({asof} 終値)", ["NYダウ", "S&P500", "NASDAQ", "SOX指数", "VIX"], p, "https://sekai-kabuka.com/shisuu.html")}
-{_section("金利・為替・商品", ["米10年債利回り", "ドル円", "WTI原油", "金先物"], p, "https://nikkei225jp.com/fx/")}
-{_section("日本株 手掛かり", ["CME日経先物(円建て)", "S&P500先物", "NASDAQ100先物"], p, "https://nikkei225jp.com/cme/")}
-
-<h3 style="margin:18px 0 6px;border-left:4px solid #345;padding-left:8px;
-font-size:15px">市場内部指標</h3>
-{ind_table}
-
-{img_html}
-{err_html}
-<div style="margin-top:20px;font-size:10px;color:#bbb">
-yfinance / nikkei225jp.com / finviz | 私的利用</div>
-</div></body></html>"""
+    return (
+        '<!DOCTYPE html>\n<html lang="ja"><head><meta charset="utf-8">'
+        '<meta name="robots" content="noindex,nofollow">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        f"<title>{SITE_NAME}</title><style>{_CSS}</style></head><body>"
+        f'<div class="wrap">{body}</div>{_POLICY_SCRIPT}</body></html>'
+    )
 
 
 # ============================================================
@@ -861,17 +1116,27 @@ def mock_data():
     vals = {
         "NYダウ": (44650, -120, 0), "S&P500": (6320.5, 42.1, 1),
         "NASDAQ": (20890.3, 185.2, 1), "SOX指数": (5420.8, 130.9, 1),
-        "VIX": (16.42, -0.85, 2), "米10年債利回り": (4.312, 0.021, 3),
+        "VIX": (16.42, -0.85, 2),
         "ドル円": (156.42, 0.38, 2), "WTI原油": (71.85, -0.92, 2),
         "金先物": (3350.1, 12.4, 1), "CME日経先物(円建て)": (41250, 310, 0),
         "S&P500先物": (6335.2, 8.1, 1), "NASDAQ100先物": (23012.5, 40.2, 1),
     }
-    units = {"米10年債利回り": "%", "WTI原油": "$", "金先物": "$"}
+    units = {"WTI原油": "$", "金先物": "$"}
     for name, (last, chg, digits) in vals.items():
         p[name] = dict(last=last, chg=chg, pct=chg / (last - chg) * 100,
                        digits=digits, unit=units.get(name, ""))
     ind = {"nikkei_vi": 21.35, "touraku": 124.6, "short_ratio": 42.7}
-    return p, ind
+    rates = {
+        "us10": dict(last=4.312, chg=0.021, pct=0.49, ma5=4.301, ma25=4.255,
+                     digits=3, unit="%"),
+        "us2": dict(last=4.285, chg=0.015, pct=0.35, ma5=4.278, ma25=4.240,
+                    digits=3, unit="%"),
+        "jp10": dict(last=1.615, chg=0.012, pct=0.75, ma5=1.608, ma25=1.585,
+                     digits=3, unit="%"),
+        "jp1": dict(last=0.795, chg=0.004, pct=0.51, ma5=0.792, ma25=0.780,
+                    digits=3, unit="%"),
+    }
+    return p, ind, rates
 
 
 def mock_charts():
@@ -899,8 +1164,8 @@ def mock_charts():
         mav5 = df["Close"].rolling(5).mean()
         mav25 = df["Close"].rolling(25).mean()
         view = df.iloc[-25:]
-        aps = [mpf.make_addplot(mav5.iloc[-25:], color="#1976d2", width=1.0),
-               mpf.make_addplot(mav25.iloc[-25:], color="#e65100", width=1.0)]
+        aps = [mpf.make_addplot(mav5.iloc[-25:], color="#5b9bff", width=1.0),
+               mpf.make_addplot(mav25.iloc[-25:], color="#ffa552", width=1.0)]
         path = WORKDIR / f"{cid}.png"
         mpf.plot(view, type="candle", style=style, addplot=aps,
                  figsize=(8, 3.8), tight_layout=True,
@@ -916,9 +1181,14 @@ def main():
     mock = os.environ.get("MOCK") == "1"
 
     if mock:
-        p, ind = mock_data()
+        p, ind, rates = mock_data()
         chart_media = mock_charts()
         media, asof = [], NOW.strftime("%m/%d")
+        try:
+            jgb_chart = make_jgb_chart(errors)   # MOCKパスで合成
+        except Exception as e:
+            jgb_chart = None
+            errors.append(f"日本国債チャート: {type(e).__name__}: {e}")
     else:
         # 一部のデータ源が失敗しても、ページ生成・デプロイは必ず最後まで走らせる。
         # （未捕捉例外で main ごと落ちると GitHub Pages が更新されないため、各所で握る）
@@ -945,29 +1215,40 @@ def main():
         except Exception as e:
             chart_media = []
             errors.append(f"チャート生成: {type(e).__name__}: {e}")
+        # 日本国債(MOF)は1回だけ取得し、金利タイルとチャートで共有する
+        try:
+            jgb_multi = fetch_jgb_multi(errors)
+        except Exception as e:
+            jgb_multi = {"jp1": None, "jp10": None}
+            errors.append(f"日本国債取得: {type(e).__name__}: {e}")
+        try:
+            rates = build_rates(errors, jgb_multi)
+        except Exception as e:
+            rates = {}
+            errors.append(f"金利集約: {type(e).__name__}: {e}")
+        try:
+            jgb_chart = make_jgb_chart(errors, series=jgb_multi.get("jp10"))
+        except Exception as e:
+            jgb_chart = None
+            errors.append(f"日本国債チャート: {type(e).__name__}: {e}")
 
-    # 日本10年国債利回り(MOF)を 米10年債(chart_tnx)の直後に挿入
-    try:
-        jgb = make_jgb_chart(errors)
-    except Exception as e:
-        jgb = None
-        errors.append(f"日本国債チャート: {type(e).__name__}: {e}")
-    if jgb:
+    # 日本10年国債チャートを 米10年債(chart_tnx)の直後に挿入
+    if jgb_chart:
         merged, inserted = [], False
         for it in chart_media:
             merged.append(it)
             if it[0] == "chart_tnx":
-                merged.extend(jgb)
+                merged.extend(jgb_chart)
                 inserted = True
         if not inserted:
-            merged.extend(jgb)
+            merged.extend(jgb_chart)
         chart_media = merged
 
-    # ローソク足チャートを画像セクションの先頭に差し込む(世界株ダッシュボードの代替)
+    # チャート画像を media に統合(build_html が cid で仕分け: chart_* と bias/表)
     media = [dict(kind="img", cid=c, title=t, path=pth, url=None)
              for (c, t, pth, _) in chart_media] + media
 
-    html = build_html(p, ind, media, errors, asof)
+    html = build_html(p, ind, rates, media, errors, asof)
 
     # --- サイト出力 (GitHub Pages用) ---
     import shutil
@@ -990,7 +1271,7 @@ def main():
 
     # --- メール送信 (SEND_MAIL=1 のときのみ) ---
     if os.environ.get("SEND_MAIL") == "1" and not mock:
-        subject = f"【朝刊】ざっくり市況ビュー {NOW.strftime('%m/%d')}"
+        subject = f"市況メモ {NOW.strftime('%m/%d %H')}時"
         send_mail(subject, html, media)
         print("--- メール送信完了 ---")
 
