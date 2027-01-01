@@ -920,16 +920,38 @@ def main():
         chart_media = mock_charts()
         media, asof = [], NOW.strftime("%m/%d")
     else:
-        p, asof = fetch_prices()
+        # 一部のデータ源が失敗しても、ページ生成・デプロイは必ず最後まで走らせる。
+        # （未捕捉例外で main ごと落ちると GitHub Pages が更新されないため、各所で握る）
+        try:
+            p, asof = fetch_prices()
+        except Exception as e:
+            p, asof = {}, "?"
+            errors.append(f"価格取得: {type(e).__name__}: {e}")
         for name, d in p.items():
             if d is None:
                 errors.append(f"{name}: yfinance取得失敗")
-        ind = fetch_indicators_requests(errors)
-        ind, media = playwright_capture(errors, ind)
-        chart_media = make_charts(errors)
+        try:
+            ind = fetch_indicators_requests(errors)
+        except Exception as e:
+            ind = {}
+            errors.append(f"指標取得: {type(e).__name__}: {e}")
+        try:
+            ind, media = playwright_capture(errors, ind)
+        except Exception as e:
+            media = []
+            errors.append(f"Playwright撮影: {type(e).__name__}: {e}")
+        try:
+            chart_media = make_charts(errors)
+        except Exception as e:
+            chart_media = []
+            errors.append(f"チャート生成: {type(e).__name__}: {e}")
 
     # 日本10年国債利回り(MOF)を 米10年債(chart_tnx)の直後に挿入
-    jgb = make_jgb_chart(errors)
+    try:
+        jgb = make_jgb_chart(errors)
+    except Exception as e:
+        jgb = None
+        errors.append(f"日本国債チャート: {type(e).__name__}: {e}")
     if jgb:
         merged, inserted = [], False
         for it in chart_media:

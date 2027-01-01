@@ -6,3 +6,4 @@ lxml
 playwright
 matplotlib
 mplfinance
+six        # mplfinance が内部で six.moves を使うが依存宣言していないため明示（CIで ModuleNotFoundError になる）
