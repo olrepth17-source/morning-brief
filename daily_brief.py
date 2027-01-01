@@ -301,24 +301,83 @@ def _series_stats(s, digits=3):
                 ma5=ma5, ma25=ma25, digits=digits, unit="%")
 
 
-def fetch_us_rates(errors):
-    """米10年(^TNX)・米2年(2YY=F)の利回りを5日/25日平均つきで取得。"""
-    import yfinance as yf
-    out = {"us10": None, "us2": None}
+def _fetch_fred_series(series_id, errors):
+    """FRED の日次CSV(fredgraph.csv)を pandas.Series(直近60営業日)で返す。失敗時 None。
+    FRED は GitHub Actions 等のcloud IPをブロックしないため、CIでも安定して取得できる。"""
+    import io, csv
+    import pandas as pd
+    url = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=" + series_id
     try:
-        df = yf.download(["^TNX", "2YY=F"], period="3mo", interval="1d",
-                         group_by="ticker", auto_adjust=False,
-                         progress=False, threads=True)
-        for key, sym in (("us10", "^TNX"), ("us2", "2YY=F")):
-            try:
-                st = _series_stats(df[sym]["Close"], 3)
-                if st is None:
-                    errors.append(f"米金利({sym}): データ不足")
-                out[key] = st
-            except Exception as e:
-                errors.append(f"米金利({sym}): {type(e).__name__}: {e}")
+        import requests
+        text = requests.get(url, headers={"User-Agent": "Mozilla/5.0"},
+                            timeout=30).text
     except Exception as e:
-        errors.append(f"米金利取得: {type(e).__name__}: {e}")
+        errors.append(f"FRED({series_id})取得: {type(e).__name__}: {e}")
+        return None
+    dates, vals = [], []
+    for row in csv.reader(io.StringIO(text)):
+        if len(row) < 2:
+            continue
+        d, v = row[0].strip(), row[1].strip()
+        if v in ("", ".") or not d or d[0].isalpha():  # ヘッダ/欠損をスキップ
+            continue
+        try:
+            vals.append(float(v))
+            dates.append(d)
+        except ValueError:
+            continue
+    if len(vals) < 2:
+        errors.append(f"FRED({series_id}): データ不足")
+        return None
+    return pd.Series(vals[-60:], index=pd.to_datetime(dates[-60:]))
+
+
+def _yf_close_series(sym, errors):
+    """yfinance 単一銘柄の Close(pandas.Series)を返す。失敗時 None。"""
+    try:
+        import yfinance as yf
+        df = yf.download(sym, period="3mo", interval="1d",
+                         auto_adjust=False, progress=False)
+        if df is None or df.empty:
+            return None
+        col = df["Close"]
+        if hasattr(col, "columns"):  # 単一でもMultiIndexになる版への保険
+            col = col.iloc[:, 0]
+        return col
+    except Exception as e:
+        errors.append(f"米金利({sym}): {type(e).__name__}: {e}")
+        return None
+
+
+def fetch_us_rates(errors):
+    """米10年・米2年の利回りを5日/25日平均つきで取得。
+    2年はYahooに指数が無く先物(2YY=F)がCIで不安定なため FRED(DGS2)を主とし、
+    10年は^TNXを主に、それぞれ逆系統をフォールバックにして二重化する。"""
+    out = {"us10": None, "us2": None}
+    scratch = []  # 中間の取得失敗は、最終的に値が埋まればユーザー向けには出さない
+
+    # 米10年: ^TNX(Yahoo) 主 → FRED(DGS10) 従
+    s = _yf_close_series("^TNX", scratch)
+    if s is not None:
+        out["us10"] = _series_stats(s, 3)
+    if out["us10"] is None:
+        fs = _fetch_fred_series("DGS10", scratch)
+        if fs is not None:
+            out["us10"] = _series_stats(fs, 3)
+    if out["us10"] is None:
+        errors.append("米10年: ^TNX/FRED(DGS10) いずれも取得不可")
+
+    # 米2年: FRED(DGS2) 主 → 2YY=F(Yahoo) 従
+    fs = _fetch_fred_series("DGS2", scratch)
+    if fs is not None:
+        out["us2"] = _series_stats(fs, 3)
+    if out["us2"] is None:
+        s = _yf_close_series("2YY=F", scratch)
+        if s is not None:
+            out["us2"] = _series_stats(s, 3)
+    if out["us2"] is None:
+        errors.append("米2年: FRED(DGS2)/Yahoo(2YY=F) いずれも取得不可")
+
     return out
 
 
